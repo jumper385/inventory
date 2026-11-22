@@ -1,0 +1,251 @@
+# AGENTS.md
+
+## Project Overview
+Minimalist inventory API for electronics parts (SMD reels, cut tape, ICs, etc.) with a FastAPI backend.
+It uses a single SQLite file. The goal is a system you can drive almost entirely by scanning barcodes:
+scan a label, and the server tells you what it is, where it lives, and where it should go back.
+
+## Commands
+- Python 3.11+ is required (standard-library `StrEnum`).
+- Install: `pip install -r requirements-dev.txt` (runtime only: `requirements.txt`).
+- Run: `uvicorn app:app --reload`
+- Initialize explicitly: `python -m core.db`. Startup also initializes automatically and preserves existing data.
+- Test: `pytest tests/`
+- The SQLite file path is set in `core/db.py`. Tests must use a temporary/in-memory DB, never the real file.
+- Set `INVENTORY_DB` in the environment or `.env` to override the default `inventory.sqlite3`.
+  The parent directory must already exist. Imports do not initialize or open the database.
+- Initialization uses schema version 1 (`PRAGMA user_version`). Unsupported or incompatible databases fail
+  explicitly; they are never reset or silently migrated. Back up existing data before a future migration.
+- `GET /health` returns `status` and `database` (`initialized`, `schema_version`, `missing_tables`).
+  It returns 200 only for an initialized, supported schema, otherwise 503; checking health does not initialize tables.
+- Interactive API documentation is available at `/docs`.
+
+## Code Style
+- Unbelievably small and minimalist codebase. Prefer deleting code to adding it.
+- DRY abstractions preferred, but only once something is repeated (rule of three); no speculative abstraction.
+- Functions can't be more than 40 lines long; otherwise abstract.
+- Plain SQL via `sqlite3` unless a dependency clearly earns its place. No ORM by default.
+- `dataclasses` for structured data passed between modules (e.g. scanner output, label payloads).
+- Enums (`status`, `lot_type`, `slot_kind`, `reason`, ...) are defined once in `core/db.py` and stored as TEXT
+  with a `CHECK` constraint. When you add a value, update the enum, the constraint, and the Tables section below.
+- Every write to stock goes through one function that also writes a `stock_movement`. Never update
+  `part_lot.quantity`, `location_id` or `status` directly.
+
+## File Structure
+```
+root/
+|- app.py            root of the API; mounts the routers in flows/
+|- core/             shared functions; no HTTP concerns in here
+|  |- db.py          database connection, schema creation, enums
+|  |- stock.py       inventory: what stock exists, how much, and where
+|  |- records.py     bounded CRUD helpers; caller owns commit / rollback
+|  |- location.py    location / category tree operations and cycle protection
+|  |- category.py    category path entry point
+|  |- project.py     projects, BoMs, and shortfall / order planning
+|  |- scanner.py     label photo -> common structured part record
+|  |- vendor.py      vendor API search (Digi-Key, Mouser, ...) -> part / vendor_part
+|  |- label.py       label generation for the Brother QL-700
+|- flows/            user flows = API endpoints; thin, call into core/
+|- tests/            bring-up and regression tests; one test file per flow at minimum
+```
+
+### core/stock.py
+- `category`: hierarchical part categories, defined the same way as `location`. The user enters a branch path such as
+  `Resistors->Thick Film Resistors` or `Integrated Circuits->Analog ICs->Operational Amplifiers`, and it is parsed
+  into category rows. Existing nodes are reused, missing ones are created.
+- `part`: the part as a concept. Usually named by MPN, but can be generic (e.g. `10k 0603 1%`).
+- `vendor_part`: where a part can be bought. One part can be ordered from several vendors.
+- `part_lot`: a physical collection of one part, which is the thing you hold in your hand. Holds the quantity and:
+  - `status`: `in_cart | ordered | in_transit | delivered | active | expired`
+  - `lot_type`: `cut_tape | reel | tray | tube | bag | boxed | assembled_part | other`
+    (keep this list shared and up to date as new types appear)
+  - `tape_width_mm`: for `reel` / `cut_tape` (8, 12, 16, 24, ...) so the lot can be matched to a compatible
+    storage or PnP slot.
+- `stock_movement`: every change to a `part_lot` (quantity, location, status) creates a movement. This makes the
+  database traceable and lets you rebuild any lot's history.
+- `location`: where a `part_lot` is stored. The user enters a branch path like
+  `ARCHIVE->ARCHIVE_L0->ARCHIVE_L0_B1->ARCHIVE_L0_B1_C0` and the tree is created. Names are arbitrary.
+  Each location has a `slot_kind` describing what it can hold:
+  - `standard`: default general storage (bags, cut tape strips, boxes). Optional `max_lots`.
+  - `reel`: reel storage, with `tape_width_mm` (max reel/tape width that fits).
+  - `pnp_feeder`: a PnP machine feeder slot, with `pnp_slot` (the slot number the machine is programmed with)
+    and `tape_width_mm`. A slot that takes cut tape rather than reels sets `accepts_cut_tape = 1`.
+  This compatibility info lets the server suggest a location when a user scans a lot that needs putting away.
+- Key questions `stock.py` answers: how much of part X do I have, where is it, and where should this lot go.
+
+### core/project.py
+- `project`: an assembly of parts (a PCB / product).
+- `project_part`: the BoM of a project. One row per designator (`R1`, `U3`, ...).
+- `part_alternative`: links each `project_part` to the `part`s it may be populated with, in priority order. This is
+  the project's only access point into the inventory system.
+- Key questions `project.py` answers: what does project X need for N boards, what do I have, and what do I need to order.
+
+### core/scanner.py
+Turns photos of part labels into one structured, ingestible record (a dataclass), regardless of vendor.
+- Supported first: Digi-Key, LCSC, Mouser, Avnet. Manufacturer reel labels (TI, Stackpole, ...) are added the same way.
+- Core capability: reliable 2D DataMatrix and QR decoding. First milestone: detect QR / DataMatrix codes in an image
+  and return their bounding boxes and decoded payloads.
+- Each vendor is a small parser function: `payload -> ScannedPart | None`. Adding a vendor = adding one parser.
+- Output fields at minimum: `mpn`, `manufacturer`, `vendor`, `vendor_pn`, `quantity`, `order_ref` (if present), `raw`.
+
+### core/vendor.py
+New-part search. Vendors such as Mouser and Digi-Key have APIs that can be queried by search string. Results
+feed into a `part` entry plus one `vendor_part` per vendor. API keys come from environment variables, never the repo.
+
+### core/label.py
+Generates labels for the Brother QL-700 using the Brother Python printing library. IDs are encoded as standard
+1D barcodes (Code 128). Every label shows a name and an optional description.
+- `part_lot` label: two barcodes, the `part_lot` ID and the `part` ID. Used to find, move and query the lot.
+- `location` label: the `location` ID. When a user creates or moves a `part_lot`, they scan the location barcode
+  to say "it's going in here".
+- Barcode payloads are prefixed so a scan is self-describing: `L<id>` = part_lot, `P<id>` = part, `S<id>` = location
+  (storage), `B<id>` = build session. Any endpoint that accepts a scan can resolve the prefix.
+
+## Tables
+Keep this section in sync with the schema in `core/db.py`. Tables have `id INTEGER PRIMARY KEY` except the
+two composite-key link tables noted below. Mutable records have `created_at` / `updated_at` (ISO-8601 TEXT, UTC);
+append-only movements have `created_at`. Tree roots are unique by name as well as siblings by `(parent_id, name)`.
+
+| Table | Columns | Notes |
+|---|---|---|
+| `category` | `name`, `parent_id → category` | `UNIQUE(parent_id, name)` |
+| `location` | `name`, `parent_id → location`, `slot_kind`, `tape_width_mm?`, `pnp_slot?`, `accepts_cut_tape`, `max_lots?` | `UNIQUE(parent_id, name)`; `slot_kind`: `standard \| reel \| pnp_feeder` |
+| `part` | `name`, `mpn?`, `manufacturer?`, `description?`, `category_id → category` | `UNIQUE(manufacturer, mpn)` |
+| `vendor_part` | `part_id → part`, `vendor`, `vendor_pn`, `url?` | `UNIQUE(vendor, vendor_pn)` |
+| `part_lot` | `part_id → part`, `vendor_part_id? → vendor_part`, `location_id? → location`, `quantity`, `status`, `lot_type`, `tape_width_mm?`, `order_ref?` | `quantity` must equal the sum of its movements |
+| `stock_movement` | `part_lot_id → part_lot`, `reason`, `qty_delta`, `from_location_id?`, `to_location_id?`, `from_status?`, `to_status?`, `build_session_id?`, `note?` | append-only; `reason`: `intake \| move \| consume \| adjust \| status` |
+| `project` | `name`, `description?` | `UNIQUE(name)` |
+| `project_part` | `project_id → project`, `designator`, `note?` | `UNIQUE(project_id, designator)` |
+| `part_alternative` | `project_part_id → project_part`, `part_id → part`, `priority` | PK `(project_part_id, part_id)`; lower priority = preferred |
+| `build_session` | `project_id → project`, `board_qty`, `kind`, `state`, `closed_at?` | `kind`: `pnp \| hand`; `state`: `picking \| building \| returning \| closed` |
+| `build_session_lot` | `build_session_id → build_session`, `part_lot_id → part_lot`, `pnp_slot?`, `qty_out`, `qty_back?` | PK `(build_session_id, part_lot_id)` |
+
+## Usage Principles
+- The number of steps is the main cost. Every flow should be doable in as few scans/taps as possible.
+  Prefer scan over type, and type over click-through-forms.
+- The system suggests, the user confirms. Never make the user work out where something goes.
+- Assume people are tired, lazy or stressed and won't always record what they did. Never block on stale data.
+  Accept the scan, log the movement, and flag inconsistencies instead of rejecting them.
+- Every scan is self-describing (barcode prefixes), so one "scan" input can drive any flow.
+- History is never lost: changes are movements, not overwrites.
+
+## User Flow Style
+Each flow is one module in `flows/` and is documented here with this template:
+
+```
+### <Flow name>
+- Trigger:  what the user is doing when they start this
+- Input:    what they scan / type
+- Steps:    numbered, from the user's point of view
+- Output:   what the API returns (and prints, if a label)
+- Writes:   tables written; must include stock_movement if stock changes
+```
+
+Endpoints are thin: parse input, call `core/`, return output. Business logic lives in `core/`.
+
+## User Flows
+
+### Manage categories and locations (implemented)
+- Trigger: set up or reorganize inventory storage and part classification.
+- Input: a node name with optional `parent_id`, or an `A->B->C` path.
+- Steps: 1. create a node or create/reuse a path; 2. list/read nodes; 3. patch a name, parent, or slot properties;
+  4. delete unused leaf nodes.
+- Output: nodes with IDs, parent IDs, timestamps, and location slot properties.
+- Writes: `category` or `location`. Cycles and duplicate siblings/roots are rejected.
+- API: `GET/POST /categories`, `GET/PATCH/DELETE /categories/{id}`, `POST /categories/path`;
+  the same routes exist under `/locations`. Path requests use `{"path": "A->B->C"}` and return the leaf.
+  Lists use `limit` (1..1000, default 100) and `offset` (default 0), ordered by ID.
+  Nodes referenced by children, parts, lots, or history cannot be deleted (409).
+
+### Manage stock records (implemented)
+- Trigger: create inventory records or correct a count, status, or storage location.
+- Input: part / vendor-part fields, or a lot's part ID, quantity, type, status, and optional location/vendor IDs.
+- Steps: 1. create a part (optionally with a category path); 2. add vendor references; 3. receive a lot;
+  4. patch the lot as it moves or its quantity/status changes; 5. retire a lot when no longer needed.
+- Output: current records and a lot's ordered movement history.
+- Writes: `part`, `vendor_part`, `part_lot`, `stock_movement`; optionally `category` for a new part's path.
+- API: `GET/POST /parts`, `/vendor-parts`, `/lots`; `GET/PATCH/DELETE /parts/{id}`,
+  `/vendor-parts/{id}`, `/lots/{id}`; `GET /lots/{id}/movements`.
+  Lists use the same pagination as trees. Part creation accepts either `category` (path) or `category_id`.
+  PATCH distinguishes omitted fields from explicit `null` for clearing optional values.
+  Lot PATCH accepts `reason` (`adjust` by default) and optional `note`. Quantity changes use `adjust` or `consume`;
+  `consume` must reduce quantity. `move` cannot change quantity/status; `status` cannot change quantity/location.
+  New lots always record `intake`, including zero-quantity planned stock.
+  Lot DELETE returns the retained lot with quantity zero, no location, and `expired` status, recording an
+  adjustment rather than deleting history. Part/vendor identity links are protected by foreign keys.
+  Slot metadata is stored, but compatibility suggestions and capacity checks are not implemented yet.
+- Core usage: `db.connect(path)` then `db.init_db(conn)`; call `stock.create_part`, `stock.receive_lot`,
+  `stock.write_lot(..., LotChange(...))`, tree helpers, or `records.get/list_records/delete`.
+  Commit or roll back explicitly and close the connection. Core helpers do not commit.
+  HTTP requests commit on success and roll back on failure. Missing records return 404, invalid input 422,
+  and uniqueness/reference conflicts 409. Stock state and its movement are written atomically.
+
+The remaining flows describe the planned higher-level features; vendor search, scanning, printing, allocation,
+putaway suggestions, and build-session behavior are not part of the barebones CRUD implementation.
+
+### Create a new part
+- Trigger: a new part is needed that isn't in the system yet.
+- Input: an MPN / search string, or a scanned vendor label.
+- Steps: 1. search vendors (or parse the scan); 2. pick the result; 3. confirm/enter the category path.
+- Output: the `part` (and `vendor_part`s), created or matched to an existing one.
+- Writes: `part`, `vendor_part`, `category` (if new branches).
+
+### Stock intake from an order
+- Trigger: an order arrives.
+- Input: scan each vendor label (photo), then scan a location label (or accept the suggestion).
+- Steps: 1. scan label → matched/created part; 2. confirm qty + `lot_type`; 3. print `part_lot` label;
+  4. server suggests a compatible location; 5. scan location to confirm.
+- Output: the new `part_lot` with its label and location.
+- Writes: `part_lot`, `stock_movement (intake)`, possibly `part` / `vendor_part`.
+
+### Plan an order against a project
+- Trigger: about to build N boards of a project.
+- Input: `project_id`, `board_qty`.
+- Steps: 1. expand BoM × N; 2. allocate available `active` stock by alternative priority; 3. list the shortfall.
+- Output: per BoM line: needed, available, short, and the cheapest/preferred `vendor_part` to order.
+  Optionally creates `part_lot`s with `status = in_cart`.
+- Writes: none, or `part_lot (in_cart)` + `stock_movement (status)` if the user accepts.
+
+### Query what parts exist for a project
+- Trigger: "can I build this?" / "what's in this project?"
+- Input: `project_id`.
+- Output: BoM lines with alternatives, matching lots, quantities and locations.
+- Writes: none.
+
+### Build session (picking, building, returning)
+Lots are claimed for a build rather than tracked per pick, because it's not known exactly which lot gets used and
+people won't record every movement. A `build_session` commits lots to a build.
+- Trigger: starting a build of N boards (`kind = pnp` or `hand`).
+- Steps:
+  1. Start session → server generates a picking slip (which lots, from which locations).
+     - `pnp`: compare against what's currently loaded in feeders, then list what to keep, what to remove,
+       what to load and into which `pnp_slot`, and what to place manually/unprogrammed.
+     - `hand`: list part, designators, qty, and location for each line.
+  2. Scan each lot as it's picked → added to `build_session_lot`.
+  3. Build.
+  4. Close session → scan lots back in (see the putaway flow). Remaining qty can be entered or estimated from the
+     BoM, and the difference is logged as `consume`.
+- Writes: `build_session`, `build_session_lot`, `stock_movement (move, consume)`.
+
+### Scan and put away ("where does this go?")
+- Trigger: the user is tired and just wants to put stuff back.
+- Input: scan a `part_lot` label.
+- Steps: 1. server returns the lot's home location, or suggests the best compatible free location;
+  2. user scans the location to confirm (or scans a different one, which is accepted and logged).
+- Rules: locations default to `standard` with optional `max_lots`. Reels go to `reel` slots with
+  `tape_width_mm` ≥ lot width. Prefer the lot's previous location, then same-category neighbours.
+- Writes: `stock_movement (move)`.
+
+## Agent Rules
+- Keep the Tables section and the enum lists in this file in sync with `core/db.py` on every schema change.
+- Every new flow gets a section above (using the template) and a test in `tests/`.
+- Don't add dependencies without saying why in the PR/commit message.
+- Don't touch the real SQLite file in tests or scripts.
+
+## Open Questions
+- PnP slot model: is `slot_kind = pnp_feeder` + `tape_width_mm` + `accepts_cut_tape` enough, or do feeders need
+  their own table (feeder type, which machine)?
+- Should `part_lot.quantity` be stored (fast) or always derived from `stock_movement` (pure)? Currently stored,
+  with the sum of movements as an invariant checked in tests.
+- Build session close-out: count remaining qty, weigh it, or estimate from the BoM × boards?
+- Does `expired` cover MSL / shelf-life, or does that need its own fields (opened_at, MSL level)?
