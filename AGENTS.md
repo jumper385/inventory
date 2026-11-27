@@ -70,7 +70,8 @@ root/
 |  |  |- <vendor>.py one module per vendor (digikey.py, mouser.py, ...)
 |  |- label.py       label generation for the Brother QL-700
 |- flows/            user flows = API endpoints; thin, call into core/
-|- scripts/          developer tools: scan_live.py (live scanner view), import_partdb.py (one-off import)
+|- scripts/          developer tools: scan_live.py (live scanner bench), import_partdb.py (one-off import),
+|                    enrich_parts.py (vendor-API backfill); the bench and backfill are HTTP clients of the API
 |- tests/            bring-up and regression tests; one test file per flow at minimum
 ```
 
@@ -137,6 +138,8 @@ New-part search. Vendors such as Digi-Key and Mouser have APIs that can be queri
 - API keys come from environment variables, never the repo: `DIGIKEY_CLIENT_ID` +
   `DIGIKEY_CLIENT_SECRET` (production app, OAuth2 client credentials, token cached until expiry)
   and `MOUSER_API_KEY`. HTTP uses stdlib urllib — no new dependency for two JSON APIs.
+- Real-API findings: Mouser can emit `MouserPartNumber: "N/A"` (treated as missing);
+  Digi-Key's keyword search ignores `RecordCount` (returns its default page size).
 
 ### core/label.py
 Generates labels for the Brother QL-700 (62 mm tape, 696 dots) with Pillow, zxing-cpp (Code 128 bars) and
@@ -256,8 +259,9 @@ Endpoints are thin: parse input, call `core/`, return output. Business logic liv
   `{plan, lot, enrichment, print_error}`. `enrichment` is the vendor-API note: new parts, and labels without a
   vendor PN (Mouser), get missing part fields filled and a `vendor_part` added (Mouser scans finally get the
   real Mouser PN). Preview never calls the vendor APIs; a failure there is a note, never a failed receive.
-- Writes: `part`, `vendor_part`, `part_lot`, `stock_movement (intake)`, optionally `category`; the bench's shelf
-  scan adds `stock_movement (move)`.
+- Writes: `part`, `vendor_part`, `part_lot`, `stock_movement (intake)`, optionally `category`; shelving in the
+  same scan goes on the intake movement (`location_id` on `POST /intake`), a later shelf scan is a
+  `stock_movement (move)` via `PATCH /lots/{id}`.
 
 ### Search vendor catalogues and enrich parts (implemented)
 - Trigger: a part needs its details filled (description, manufacturer, vendor PNs) or you want to
@@ -277,14 +281,17 @@ Endpoints are thin: parse input, call `core/`, return output. Business logic liv
   reason when the printer is not set up or fails).
 - Writes: none.
 
-The remaining flows describe the planned higher-level features; vendor search, allocation, putaway suggestions,
+The remaining flows describe the planned higher-level features; allocation, putaway suggestions,
 and build-session behavior are not implemented yet.
 
 ### Create a new part
 - Trigger: a new part is needed that isn't in the system yet.
-- Input: an MPN / search string, or a scanned vendor label. (Search is live at
-  `GET /vendors/search`; the pick-and-create endpoint is not built yet.)
-- Steps: 1. search vendors (or parse the scan); 2. pick the result; 3. confirm/enter the category path.
+- Input: an MPN / search string, or a scanned vendor label. (`GET /vendors/search` is the helper that
+  feeds this; the user picks a result, which pre-fills a form.)
+- Steps: 1. search vendors (or parse the scan); 2. pick the result — it pre-fills a form; 3. the user edits
+  the fields (the user owns the final part entry) and confirms the category path; 4. submit through the
+  existing `POST /parts` + `POST /vendor-parts`. No pick-and-create endpoint is planned: the form edits the
+  offer first, and the stock endpoints already accept the edited values. What's missing is the UI itself.
 - Output: the `part` (and `vendor_part`s), created or matched to an existing one.
 - Writes: `part`, `vendor_part`, `category` (if new branches).
 
@@ -338,7 +345,8 @@ people won't record every movement. A `build_session` commits lots to a build.
 - Keep the Tables section and the enum lists in this file in sync with `core/db.py` on every schema change.
 - Every new flow gets a section above (using the template) and a test in `tests/`.
 - Don't add dependencies without saying why in the PR/commit message.
-- Don't touch the real SQLite file in tests or scripts.
+- Don't touch the real SQLite file in tests. Scripts go through the running API rather than opening the
+  file themselves (`import_partdb.py` excepted: it takes an explicit `--db` target).
 
 ## Open Questions
 - PnP slot model: is `slot_kind = pnp_feeder` + `tape_width_mm` + `accepts_cut_tape` enough, or do feeders need
