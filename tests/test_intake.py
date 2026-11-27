@@ -1,6 +1,6 @@
 import pytest
 
-from core import intake, location, stock
+from core import intake, location, stock, vendor
 from core.db import LotType
 from core.scanner import parse
 
@@ -31,7 +31,7 @@ def test_guess_lot_type_from_digikey_suffix(vendor_pn, expected):
 
 def test_new_label_creates_part_vendor_part_and_lot(db_conn):
     assert intake.plan(db_conn, DIGIKEY_REEL).match == "new"
-    plan, lot = intake.receive(db_conn, DIGIKEY_REEL, category="Resistors->Thick Film")
+    plan, lot, _ = intake.receive(db_conn, DIGIKEY_REEL, category="Resistors->Thick Film")
     part = db_conn.execute("SELECT * FROM part WHERE id = ?", (lot["part_id"],)).fetchone()
     assert (part["name"], part["mpn"], part["category_id"]) == (
         "RC0805FR-07715RL", "RC0805FR-07715RL", location.create_path(db_conn, "category",
@@ -46,12 +46,12 @@ def test_new_label_creates_part_vendor_part_and_lot(db_conn):
 
 
 def test_rescanning_a_label_is_flagged_until_confirmed(db_conn):
-    _, first = intake.receive(db_conn, DIGIKEY_REEL)
+    _, first, _ = intake.receive(db_conn, DIGIKEY_REEL)
     again = intake.plan(db_conn, DIGIKEY_REEL)
     assert (again.match, again.duplicate_lot_ids) == ("vendor_part", [first["id"]])
     with pytest.raises(intake.DuplicateScan):
         intake.receive(db_conn, DIGIKEY_REEL)
-    _, second = intake.receive(db_conn, DIGIKEY_REEL, allow_duplicate=True)
+    _, second, _ = intake.receive(db_conn, DIGIKEY_REEL, allow_duplicate=True)
     assert second["part_id"] == first["part_id"] and second["id"] != first["id"]
     assert db_conn.execute("SELECT count(*) FROM vendor_part").fetchone()[0] == 1
 
@@ -59,7 +59,7 @@ def test_rescanning_a_label_is_flagged_until_confirmed(db_conn):
 def test_matches_existing_part_by_mpn_and_adds_the_vendor_part(db_conn):
     part = stock.create_part(db_conn, "715R", mpn="RC0805FR-07715RL")
     other = stock.create_part(db_conn, "715R dup", mpn="RC0805FR-07715RL", manufacturer="Yageo")
-    plan, lot = intake.receive(db_conn, DIGIKEY_REEL)
+    plan, lot, _ = intake.receive(db_conn, DIGIKEY_REEL)
     assert (plan.match, plan.part_id, plan.other_part_ids) == ("mpn", part, [other])
     assert db_conn.execute("SELECT part_id FROM vendor_part WHERE id = ?",
                            (lot["vendor_part_id"],)).fetchone()[0] == part
@@ -68,25 +68,42 @@ def test_matches_existing_part_by_mpn_and_adds_the_vendor_part(db_conn):
 def test_mouser_label_links_the_parts_only_mouser_vendor_part(db_conn):
     part = stock.create_part(db_conn, "CL05A474KA5NNNC", mpn="CL05A474KA5NNNC")
     mouser = stock.create_vendor_part(db_conn, part, "mouser", "187-CL05A474KA5NNNC")
-    plan, lot = intake.receive(db_conn, MOUSER)
+    plan, lot, _ = intake.receive(db_conn, MOUSER)
     assert (plan.match, lot["vendor_part_id"], lot["order_ref"], lot["lot_type"]) == (
         "mpn", mouser, "093643339", "bag")
 
 
 def test_new_mouser_and_manufacturer_labels_create_no_vendor_part(db_conn):
-    _, mouser_lot = intake.receive(db_conn, MOUSER)
-    _, ti_lot = intake.receive(db_conn, TI_REEL)
+    _, mouser_lot, _ = intake.receive(db_conn, MOUSER)
+    _, ti_lot, _ = intake.receive(db_conn, TI_REEL)
     assert mouser_lot["vendor_part_id"] is None and ti_lot["vendor_part_id"] is None
     assert db_conn.execute("SELECT manufacturer FROM part WHERE id = ?",
                            (mouser_lot["part_id"],)).fetchone()[0] == "Samsung Electro-Mechanics"
     assert db_conn.execute("SELECT count(*) FROM vendor_part").fetchone()[0] == 0
 
 
+def test_new_mouser_part_is_enriched_from_the_vendor_api(db_conn, monkeypatch):
+    offer = vendor.Offer(vendor="mouser", vendor_pn="187-CL05A474KA5NNNC",
+                         mpn="CL05A474KA5NNNC", manufacturer="Samsung Electro-Mechanics",
+                         description="CAP CER 4.7UF 16V X5R 0402", url="https://mou.sr/x",
+                         raw={})
+    monkeypatch.setattr(vendor, "search", lambda query, limit=10: [offer])
+    _, lot, note = intake.receive(db_conn, MOUSER)
+    assert "mouser 187-CL05A474KA5NNNC" in note
+    part = db_conn.execute("SELECT * FROM part WHERE id = ?", (lot["part_id"],)).fetchone()
+    assert (part["manufacturer"], part["description"]) == (
+        "Samsung Electro-Mechanics", "CAP CER 4.7UF 16V X5R 0402")
+    vendor_part = db_conn.execute("SELECT * FROM vendor_part WHERE part_id = ?",
+                                  (part["id"],)).fetchone()
+    assert vendor_part["vendor_pn"] == "187-CL05A474KA5NNNC"
+    assert lot["vendor_part_id"] == vendor_part["id"]
+
+
 def test_quantity_override_and_missing_quantity(db_conn):
     no_quantity = ecia("P1-ND", "1PX1", "11ZPICK")
     with pytest.raises(ValueError, match="no quantity"):
         intake.receive(db_conn, no_quantity)
-    _, lot = intake.receive(db_conn, no_quantity, quantity=3, lot_type=LotType.TUBE)
+    _, lot, _ = intake.receive(db_conn, no_quantity, quantity=3, lot_type=LotType.TUBE)
     assert (lot["quantity"], lot["lot_type"]) == (3, "tube")
     with pytest.raises(ValueError, match="Not a recognised"):
         intake.plan(db_conn, "L_00000000000012")

@@ -10,8 +10,11 @@ orange = code found but nothing recognised it. The panel shows what `r` would do
 
 Keys:
     r      receive the vendor label in view (and shelve it if a shelf label is in view too);
-           with a lot label + shelf label in view, move that lot to the shelf
+           with a lot label + shelf label in view, move that lot to the shelf. New parts are
+           enriched from the vendor APIs (description, vendor part numbers)
     a / R  receive a label that was already received (a second reel with the same label)
+    e      enrich the part in view (a part / lot label, or a received vendor label) from the
+           vendor APIs: fills missing description / manufacturer, adds missing vendor parts
     p      print the label of what's in view: a lot, shelf or part label, or a vendor label that was
            already received (prints its lot); with nothing in view, the current lot
     space  pause    s  save the raw frame + payloads to captures/    q  quit
@@ -36,7 +39,7 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # allow `python scripts/scan_live.py`
-from core import db, intake, label, scanner, stock  # noqa: E402
+from core import db, intake, label, records, scanner, stock, vendor  # noqa: E402
 from core.db import MovementReason  # noqa: E402
 from core.scanner import ecia  # noqa: E402
 
@@ -172,7 +175,7 @@ class Bench:
     """Intake state: the database, and the lot that a shelf scan would put away."""
     conn: sqlite3.Connection
     lot_id: int | None = None
-    message: str = "r receive / shelve   a receive again   p print label"
+    message: str = "r receive / shelve   a receive again   e enrich   p print label"
     notes: dict[str, Lines] = field(default_factory=dict)   # payload -> panel lines
 
     def describe(self, found: scanner.Scan) -> Lines:
@@ -220,9 +223,12 @@ def act(bench: Bench, scans: list[scanner.Scan], again: bool = False) -> str:
     done = []
     try:
         if vendor:
-            _, lot = intake.receive(bench.conn, vendor[0].code.payload, allow_duplicate=again)
+            _, lot, note = intake.receive(bench.conn, vendor[0].code.payload,
+                                          allow_duplicate=again)
             bench.lot_id = lot["id"]
             done.append(f"received lot {lot['id']}: {lot['quantity']} x {lot['lot_type']}")
+            if note:
+                done.append(f"enriched: {note}")
         elif lots:
             bench.lot_id = lots[0]
         if shelves and bench.lot_id is not None:
@@ -237,6 +243,34 @@ def act(bench: Bench, scans: list[scanner.Scan], again: bool = False) -> str:
     finally:
         bench.notes.clear()
     return "; ".join(done) or "Nothing to do: show a vendor label, a lot label or a shelf label"
+
+
+def enrich_view(bench: Bench, scans: list[scanner.Scan]) -> str:
+    """The e key: enrich the part in view from the vendor APIs."""
+    part_ids = set()
+    for found in scans:
+        if found.part:
+            try:
+                part_id = intake.plan(bench.conn, found.code.payload).part_id
+            except ValueError:
+                part_id = None
+            if part_id is None:
+                return "That label's part doesn't exist yet: press r to receive it"
+            part_ids.add(part_id)
+        elif found.label and found.label.table == "part":
+            part_ids.add(found.label.id)
+        elif found.label and found.label.table == "part_lot":
+            part_ids.add(records.get(bench.conn, "part_lot", found.label.id)["part_id"])
+    if len(part_ids) != 1:
+        return "Show one part, lot or received vendor label to enrich"
+    try:
+        note = vendor.enrich_part(bench.conn, part_ids.pop())
+        bench.conn.commit()
+    except (LookupError, sqlite3.Error) as error:
+        bench.conn.rollback()
+        return f"Not enriched: {error}"
+    bench.notes.clear()
+    return f"enriched: {note}" if note else "No exact MPN match on the vendor APIs"
 
 
 def print_target(bench: Bench, scans: list[scanner.Scan]) -> tuple[str, int] | str:
@@ -324,6 +358,9 @@ def run(source: Iterator[np.ndarray], captures: Path, bench: Bench) -> None:
             save(captures, frame, scans)
         if key in (ord("r"), ord("a"), ord("R")):
             bench.message = act(bench, scans, again=key != ord("r"))
+            print(bench.message)
+        elif key == ord("e"):
+            bench.message = enrich_view(bench, scans)
             print(bench.message)
         elif key == ord("p"):
             bench.message = print_label(bench, scans)

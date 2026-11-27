@@ -3,13 +3,14 @@
 `plan` previews what a scan would do without writing; `receive` does it. Matching order:
 the vendor part (vendor + vendor PN), then the part's MPN, else a new part named by its MPN.
 A label already stored on a lot (same raw text) is reported as a duplicate and only received
-again when the caller says so.
+again when the caller says so. New parts, and labels without a vendor PN (Mouser), are
+enriched from the vendor APIs (`vendor.enrich_part`); that never blocks the receive.
 """
 
 import sqlite3
 from dataclasses import dataclass
 
-from core import records, scanner, stock
+from core import records, scanner, stock, vendor
 from core.db import LotStatus, LotType
 from core.scanner import ScannedPart
 
@@ -89,8 +90,9 @@ def receive(
     conn: sqlite3.Connection, payload: str, *, quantity: int | None = None,
     lot_type: LotType | None = None, location_id: int | None = None,
     category: str | None = None, allow_duplicate: bool = False,
-) -> tuple[IntakePlan, sqlite3.Row]:
-    """Create whatever the plan says is missing, then the lot with its intake movement."""
+) -> tuple[IntakePlan, sqlite3.Row, str | None]:
+    """Create whatever the plan says is missing, then the lot with its intake movement.
+    The third return is the vendor-API enrichment note (None when nothing changed)."""
     with records.atomic(conn):
         intake = plan(conn, payload)
         scanned = intake.scanned
@@ -108,8 +110,14 @@ def receive(
         if vendor_part_id is None and scanned.vendor != "other" and scanned.vendor_pn:
             vendor_part_id = stock.create_vendor_part(conn, part_id, scanned.vendor,
                                                       scanned.vendor_pn)
+        note = None
+        if intake.part_id is None or (vendor_part_id is None and scanned.vendor != "other"):
+            note = vendor.enrich_part(conn, part_id, vendor_name=scanned.vendor)
+            if vendor_part_id is None and scanned.vendor != "other":
+                found = _vendor_part(conn, scanned, part_id)  # enrichment may have added it
+                vendor_part_id = found["id"] if found else None
         lot_id = stock.receive_lot(
             conn, part_id, quantity, lot_type or intake.lot_type, LotStatus.ACTIVE,
             location_id, vendor_part_id, order_ref=scanned.order_ref, raw_scan=payload,
             note=f"Scanned {scanned.vendor} label")
-        return intake, records.get(conn, "part_lot", lot_id)
+        return intake, records.get(conn, "part_lot", lot_id), note

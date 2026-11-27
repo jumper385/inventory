@@ -43,13 +43,13 @@ def preview(body: IntakeScan, conn: DB):
 @router.post("", status_code=201)
 def receive(body: IntakeReceive, conn: DB):
     try:
-        plan, lot = intake.receive(
+        plan, lot, note = intake.receive(
             conn, body.payload, quantity=body.quantity, lot_type=body.lot_type,
             location_id=location_id(body), category=body.category,
             allow_duplicate=body.allow_duplicate)
     except intake.DuplicateScan as error:
         return JSONResponse(status_code=409,
                             content={"detail": str(error), "lot_ids": error.lot_ids})
-    return {"plan": asdict(plan), "lot": dict(lot),
+    return {"plan": asdict(plan), "lot": dict(lot), "enrichment": note,
             # A printer problem is reported; it never undoes the intake.
             "print_error": label.try_print(conn, "part_lot", lot["id"]) if body.print_label else None}

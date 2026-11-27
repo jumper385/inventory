@@ -21,6 +21,7 @@ scan a label, and the server tells you what it is, where it lives, and where it 
 - Interactive API documentation is available at `/docs`.
 - Live scanner and intake bench: `python scripts/scan_live.py [camera index | image | video | URL]`.
   r receives the vendor label in view (and shelves it when a shelf label is in view), a (or R) receives a repeat label,
+  e enriches the part in view (a part / lot label or a received vendor label) from the vendor APIs,
   p prints the label of what's in view: a lot / shelf / part label, or a received vendor label's
   lot (else the current lot), s saves the frame + payloads to the git-ignored `captures/`, q quits.
   Writes to `INVENTORY_DB` unless `--db` is given. Needs the GUI `opencv-python`.
@@ -29,6 +30,9 @@ scan a label, and the server tells you what it is, where it lives, and where it 
 - Import from Part-DB: `python scripts/import_partdb.py <copy of Part-DB app.db> [--db target] [--dry-run]`.
   Keeps Part-DB IDs for categories, locations, parts, vendor parts and lots so printed labels stay valid; the
   target must be empty. Footprints, parameters, attachments, prices, projects and Part-DB's log are not imported.
+- Backfill part details from the vendor APIs: `python scripts/enrich_parts.py [--dry-run] [--db target]`.
+  One keyword search per configured vendor per part, so a full run costs parts × vendors API calls
+  (free Mouser keys are rate-limited).
 
 ## Code Style
 - Unbelievably small and minimalist codebase. Prefer deleting code to adding it.
@@ -57,7 +61,10 @@ root/
 |  |  |- image.py    image -> DataMatrix / QR codes with bounding boxes (OpenCV + zxing-cpp)
 |  |  |- ecia.py     shared ECIA (ISO/IEC 15434 format 06) field parser + generic fallback
 |  |  |- <vendor>.py one parser per vendor (digikey.py, mouser.py, ...)
-|  |- vendor.py      vendor API search (Digi-Key, Mouser, ...) -> part / vendor_part
+|  |- vendor/        vendor API search (Digi-Key, Mouser, ...) -> common Offer record
+|  |  |- http.py     shared JSON POST helper (stdlib urllib)
+|  |  |- record.py   the Offer dataclass + part_row / vendor_part_row helpers
+|  |  |- <vendor>.py one module per vendor (digikey.py, mouser.py, ...)
 |  |- label.py       label generation for the Brother QL-700
 |- flows/            user flows = API endpoints; thin, call into core/
 |- scripts/          developer tools: scan_live.py (live scanner view), import_partdb.py (one-off import)
@@ -111,9 +118,22 @@ Turns photos of part labels into one structured, ingestible record (a dataclass)
   Mouser labels carry no Mouser part number; LCSC uses a QR `{pc:C123,pm:<MPN>,qty:..,on:<order>,...}`.
 - Output fields: `vendor`, `mpn`, `manufacturer`, `vendor_pn`, `quantity`, `order_ref` (if present), `raw`.
 
-### core/vendor.py
-New-part search. Vendors such as Mouser and Digi-Key have APIs that can be queried by search string. Results
-feed into a `part` entry plus one `vendor_part` per vendor. API keys come from environment variables, never the repo.
+### core/vendor/
+New-part search. Vendors such as Digi-Key and Mouser have APIs that can be queried by search string.
+- `vendor.search(query)` fans out to every configured vendor and returns `Offer`s
+  (`vendor`, `vendor_pn`, `mpn`, `manufacturer`, `description`, `url`, `raw`). `raw` keeps the vendor's
+  own product JSON verbatim so the metadata can be audited against the source later.
+- `vendor.enrich_part(conn, part_id, vendor_name=None)` fills a part's missing description /
+  manufacturer and adds a `vendor_part` per vendor whose catalogue has the exact MPN. It returns a
+  note, and API problems come back as the note text instead of raising — enriching must never undo
+  the write that triggered it.
+- `Offer.part_row()` / `Offer.vendor_part_row(part_id)` produce the kwargs for
+  `stock.create_part` / `stock.create_vendor_part`, so a picked result fills the row entries directly.
+- To add a vendor, write `core/vendor/<vendor>.py` with `configured()` and `search(query, limit)`
+  and add it to `VENDORS` in `core/vendor/__init__.py`. Unconfigured vendors are skipped silently.
+- API keys come from environment variables, never the repo: `DIGIKEY_CLIENT_ID` +
+  `DIGIKEY_CLIENT_SECRET` (production app, OAuth2 client credentials, token cached until expiry)
+  and `MOUSER_API_KEY`. HTTP uses stdlib urllib — no new dependency for two JSON APIs.
 
 ### core/label.py
 Generates labels for the Brother QL-700 (62 mm tape, 696 dots) with Pillow, zxing-cpp (Code 128 bars) and
@@ -229,7 +249,10 @@ Endpoints are thin: parse input, call `core/`, return output. Business logic liv
   Digi-Key PN suffix (`TR`/`-2`/`DKR`/`-6` reel, `CT`/`-1` cut tape), otherwise `bag`. The label's raw text is
   stored; a label already on a lot is refused (409) unless `allow_duplicate` is set.
 - Output: `POST /intake/preview` (`{payload}`) returns the plan; `POST /intake` (`{payload, quantity?, lot_type?,
-  location_id? | location_label?, category?, allow_duplicate?, print_label?}`) returns `{plan, lot, print_error}`.
+  location_id? | location_label?, category?, allow_duplicate?, print_label?}`) returns
+  `{plan, lot, enrichment, print_error}`. `enrichment` is the vendor-API note: new parts, and labels without a
+  vendor PN (Mouser), get missing part fields filled and a `vendor_part` added (Mouser scans finally get the
+  real Mouser PN). Preview never calls the vendor APIs; a failure there is a note, never a failed receive.
 - Writes: `part`, `vendor_part`, `part_lot`, `stock_movement (intake)`, optionally `category`; the bench's shelf
   scan adds `stock_movement (move)`.
 
@@ -244,7 +267,8 @@ and build-session behavior are not implemented yet.
 
 ### Create a new part
 - Trigger: a new part is needed that isn't in the system yet.
-- Input: an MPN / search string, or a scanned vendor label.
+- Input: an MPN / search string, or a scanned vendor label. (Vendor search works in
+  `core/vendor`; the flow endpoint is not built yet.)
 - Steps: 1. search vendors (or parse the scan); 2. pick the result; 3. confirm/enter the category path.
 - Output: the `part` (and `vendor_part`s), created or matched to an existing one.
 - Writes: `part`, `vendor_part`, `category` (if new branches).
