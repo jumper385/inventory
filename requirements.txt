@@ -1,6 +1,8 @@
+brother_ql
 fastapi>=0.115
 numpy
 opencv-python
+Pillow
 pydantic>=2
 python-dotenv
 python-multipart

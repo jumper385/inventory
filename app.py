@@ -6,7 +6,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from core import db, records
-from flows import categories, health, locations, scan, stock
+from flows import categories, health, intake, labels, locations, scan, stock
 
 
 @asynccontextmanager
@@ -19,7 +19,8 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
 
 app = FastAPI(title="Inventory API", lifespan=lifespan)
 for router in (health.router, categories.router, locations.router,
-               stock.parts, stock.vendors, stock.lots, scan.router):
+               stock.parts, stock.vendors, stock.lots, scan.router, intake.router,
+               labels.router):
     app.include_router(router)
 
 

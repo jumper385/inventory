@@ -19,8 +19,13 @@ scan a label, and the server tells you what it is, where it lives, and where it 
 - `GET /health` returns `status` and `database` (`initialized`, `schema_version`, `missing_tables`).
   It returns 200 only for an initialized, supported schema, otherwise 503; checking health does not initialize tables.
 - Interactive API documentation is available at `/docs`.
-- Live scanner debug window: `python scripts/scan_live.py [camera index | image | video | URL]`
-  (q quit, space pause, s save frame + payloads to the git-ignored `captures/`). Needs the GUI `opencv-python`.
+- Live scanner and intake bench: `python scripts/scan_live.py [camera index | image | video | URL]`.
+  r receives the vendor label in view (and shelves it when a shelf label is in view), R receives a repeat label,
+  p prints the label of what's in view: a lot / shelf / part label, or a received vendor label's
+  lot (else the current lot), s saves the frame + payloads to the git-ignored `captures/`, q quits.
+  Writes to `INVENTORY_DB` unless `--db` is given. Needs the GUI `opencv-python`.
+- Printing: set `BROTHER_QL_PRINTER` (e.g. `usb://0x04f9:0x2042`; find it with `brother_ql -b pyusb discover`),
+  optionally `BROTHER_QL_MODEL` (QL-700) and `BROTHER_QL_LABEL` (62), in the environment or `.env`.
 - Import from Part-DB: `python scripts/import_partdb.py <copy of Part-DB app.db> [--db target] [--dry-run]`.
   Keeps Part-DB IDs for categories, locations, parts, vendor parts and lots so printed labels stay valid; the
   target must be empty. Footprints, parameters, attachments, prices, projects and Part-DB's log are not imported.
@@ -46,6 +51,7 @@ root/
 |  |- records.py     bounded CRUD helpers; caller owns commit / rollback
 |  |- location.py    location / category tree operations and cycle protection
 |  |- category.py    category path entry point
+|  |- intake.py      vendor label scan -> matched/created part, vendor part and lot
 |  |- project.py     projects, BoMs, and shortfall / order planning
 |  |- scanner/       label photo / scanned text -> common structured part record
 |  |  |- image.py    image -> DataMatrix / QR codes with bounding boxes (OpenCV + zxing-cpp)
@@ -110,15 +116,16 @@ New-part search. Vendors such as Mouser and Digi-Key have APIs that can be queri
 feed into a `part` entry plus one `vendor_part` per vendor. API keys come from environment variables, never the repo.
 
 ### core/label.py
-Generates labels for the Brother QL-700 using the Brother Python printing library. IDs are encoded as standard
-1D barcodes (Code 128). Every label shows a name and an optional description.
+Generates labels for the Brother QL-700 (62 mm tape, 696 dots) with Pillow, zxing-cpp (Code 128 bars) and
+`brother_ql`. Every label shows a name and an optional description, then one barcode per code with its text.
 - `part_lot` label: two barcodes, the `part_lot` ID and the `part` ID. Used to find, move and query the lot.
 - `location` label: the `location` ID. When a user creates or moves a `part_lot`, they scan the location barcode
   to say "it's going in here".
 - Barcode payloads are prefixed so a scan is self-describing: `L<id>` = part_lot, `P<id>` = part, `S<id>` = location
   (storage), `B<id>` = build session. Any endpoint that accepts a scan can resolve the prefix.
-- `read_label` also accepts the Part-DB-era format `L_00000000000012` (underscore, zero padded), so labels printed
-  before the import keep working.
+- New labels print in the Part-DB-era form `L_00000000000012` (`P`/`L` 14 digits, `S`/`B` 12) so all labels
+  match; `read_label` accepts that and the short `L12`.
+- `try_print` reports printer failures as text, so a print problem never undoes the write that preceded it.
 
 ## Tables
 Keep this section in sync with the schema in `core/db.py`. Tables have `id INTEGER PRIMARY KEY` except the
@@ -209,8 +216,29 @@ Endpoints are thin: parse input, call `core/`, return output. Business logic liv
   Unreadable images return 422.
 - Writes: none. Matching / creating parts and lots from a scan belongs to the intake flow.
 
-The remaining flows describe the planned higher-level features; vendor search, scan-driven intake, printing, allocation,
-putaway suggestions, and build-session behavior are not part of the barebones CRUD implementation.
+### Receive a vendor label (implemented)
+- Trigger: an order arrives, or existing stock without a record is found.
+- Input: a vendor label (Digi-Key, Mouser, LCSC, other ECIA), optionally a shelf label.
+- Steps: 1. scan the label; the preview says what will happen; 2. confirm (bench: `r`); 3. optionally scan a shelf
+  label in the same view to shelve it; 4. print the lot label (bench: `p`, API: `print_label`).
+- Matching: vendor part by (vendor, vendor PN); else part by MPN (lowest ID; others reported as possible duplicates);
+  else a new part named by its MPN with the label's manufacturer. A new vendor part is added when the label has a
+  vendor PN; labels without one (Mouser) link the part's only vendor part from that vendor. Lot type comes from the
+  Digi-Key PN suffix (`TR`/`-2`/`DKR`/`-6` reel, `CT`/`-1` cut tape), otherwise `bag`. The label's raw text is
+  stored; a label already on a lot is refused (409) unless `allow_duplicate` is set.
+- Output: `POST /intake/preview` (`{payload}`) returns the plan; `POST /intake` (`{payload, quantity?, lot_type?,
+  location_id? | location_label?, category?, allow_duplicate?, print_label?}`) returns `{plan, lot, print_error}`.
+- Writes: `part`, `vendor_part`, `part_lot`, `stock_movement (intake)`, optionally `category`; the bench's shelf
+  scan adds `stock_movement (move)`.
+
+### Print labels (implemented)
+- Trigger: a lot, part or location needs a (new) label.
+- Output: `GET /labels/{part|part_lot|location}/{id}.png` previews; `POST .../print` prints (503 with the
+  reason when the printer is not set up or fails).
+- Writes: none.
+
+The remaining flows describe the planned higher-level features; vendor search, allocation, putaway suggestions,
+and build-session behavior are not implemented yet.
 
 ### Create a new part
 - Trigger: a new part is needed that isn't in the system yet.
@@ -219,7 +247,7 @@ putaway suggestions, and build-session behavior are not part of the barebones CR
 - Output: the `part` (and `vendor_part`s), created or matched to an existing one.
 - Writes: `part`, `vendor_part`, `category` (if new branches).
 
-### Stock intake from an order
+### Stock intake from an order (implemented as "Receive a vendor label", except location suggestions)
 - Trigger: an order arrives.
 - Input: scan each vendor label (photo), then scan a location label (or accept the suggestion).
 - Steps: 1. scan label → matched/created part; 2. confirm qty + `lot_type`; 3. print `part_lot` label;

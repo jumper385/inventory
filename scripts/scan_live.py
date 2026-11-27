@@ -1,4 +1,4 @@
-"""Live scanner debug view: camera -> core.scanner (decode + parse) -> annotated window.
+"""Live scanner and intake bench: camera -> core.scanner -> annotated window, plus receiving.
 
     python scripts/scan_live.py                          # webcam 0 (or: python -m scripts.scan_live)
     python scripts/scan_live.py 2                        # another camera index
@@ -6,19 +6,29 @@
     python scripts/scan_live.py rtsp://CAMERA/stream     # a stream URL (RTSP, HTTP MJPEG, ...)
 
 Green box = vendor label parsed into a part, blue = one of our labels (L12, S3, ...),
-orange = code found but nothing recognised it.
-Keys: q quit, space pause, s save the raw frame + payloads to captures/ (test fixture material).
+orange = code found but nothing recognised it. The panel shows what `r` would do.
+
+Keys:
+    r      receive the vendor label in view (and shelve it if a shelf label is in view too);
+           with a lot label + shelf label in view, move that lot to the shelf
+    R      receive a label that was already received (a second reel with the same label)
+    p      print the label of what's in view: a lot, shelf or part label, or a vendor label that was
+           already received (prints its lot); with nothing in view, the current lot
+    space  pause    s  save the raw frame + payloads to captures/    q  quit
 New payloads are also printed to the terminal once each, so they can be copied.
+Writes go to INVENTORY_DB (inventory.sqlite3) unless --db says otherwise.
 """
 
 import argparse
 import os
+import sqlite3
 import sys
+import textwrap
 import threading
 import time
 from collections.abc import Iterator
 from contextlib import closing
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 
@@ -26,7 +36,8 @@ import cv2
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # allow `python scripts/scan_live.py`
-from core import scanner  # noqa: E402
+from core import db, intake, label, scanner, stock  # noqa: E402
+from core.db import MovementReason  # noqa: E402
 from core.scanner import ecia  # noqa: E402
 
 WINDOW = "scanner"
@@ -126,11 +137,13 @@ def draw_boxes(frame: np.ndarray, scans: list[scanner.Scan]) -> np.ndarray:
     return frame
 
 
-def panel_lines(scans: list[scanner.Scan], status: str) -> list[tuple[str, tuple]]:
-    lines = [(status, WHITE), (f"codes in view: {len(scans)}", WHITE)]
+def panel_lines(scans: list[scanner.Scan], status: str, bench: Bench) -> Lines:
+    lines = [(status, WHITE)] + [(line, WHITE) for line in textwrap.wrap(bench.message, 52)]
+    lines.append((f"current lot: {bench.lot_id}   codes in view: {len(scans)}", WHITE))
     for number, found in enumerate(scans, 1):
         part, (name, colour) = found.part, describe(found)
         lines.append((f"[{number}] {found.code.format} -> {name}", colour))
+        lines += bench.describe(found)
         if part:
             lines += [(f"  {key:<13}{getattr(part, key)}", WHITE) for key in PART_FIELDS]
         fields = ecia.fields(found.code.payload)
@@ -141,13 +154,117 @@ def panel_lines(scans: list[scanner.Scan], status: str) -> list[tuple[str, tuple
     return lines
 
 
-def compose(frame: np.ndarray, scans: list[scanner.Scan], status: str) -> np.ndarray:
+def compose(frame: np.ndarray, scans: list[scanner.Scan], status: str, bench: Bench) -> np.ndarray:
     view = draw_boxes(frame, scans)
     view = cv2.resize(view, (round(view.shape[1] * VIEW_HEIGHT / view.shape[0]), VIEW_HEIGHT))
     panel = np.full((VIEW_HEIGHT, PANEL_WIDTH, 3), 30, np.uint8)
-    for row, (line, colour) in enumerate(panel_lines(scans, status)[:VIEW_HEIGHT // LINE - 1], 1):
+    lines = panel_lines(scans, status, bench)[:VIEW_HEIGHT // LINE - 1]
+    for row, (line, colour) in enumerate(lines, 1):
         text(panel, line[:52], (10, row * LINE), colour, scale=0.5)
     return np.hstack([view, panel])
+
+
+Lines = list[tuple[str, tuple]]
+
+
+@dataclass
+class Bench:
+    """Intake state: the database, and the lot that a shelf scan would put away."""
+    conn: sqlite3.Connection
+    lot_id: int | None = None
+    message: str = "r receive / shelve   R receive again   p print label"
+    notes: dict[str, Lines] = field(default_factory=dict)   # payload -> panel lines
+
+    def describe(self, found: scanner.Scan) -> Lines:
+        if found.code.payload not in self.notes:
+            self.notes[found.code.payload] = record_lines(self.conn, found)
+        return self.notes[found.code.payload]
+
+
+def record_lines(conn: sqlite3.Connection, found: scanner.Scan) -> Lines:
+    """What the database knows about a code, or what receiving it would do."""
+    if found.part:
+        try:
+            plan = intake.plan(conn, found.code.payload)
+        except ValueError as error:
+            return [(f"  {error}", ORANGE)]
+        target = "new part" if plan.part_id is None else f"part {plan.part_id} by {plan.match}"
+        lines = [(f"  r -> {target}: {plan.quantity} x {plan.lot_type}", GREEN)]
+        if plan.duplicate_lot_ids:
+            lines.append((f"  ALREADY RECEIVED as lot {plan.duplicate_lot_ids} (R = again)", ORANGE))
+        if plan.other_part_ids:
+            lines.append((f"  same MPN also on part {plan.other_part_ids}", ORANGE))
+        return lines
+    if found.label is None or found.label.table == "build_session":
+        return []
+    if found.label.table == "part_lot":
+        row = conn.execute(
+            "SELECT p.name || ', ' || l.quantity || ' @ ' || coalesce(s.name, 'no location') "
+            "FROM part_lot l JOIN part p ON p.id = l.part_id "
+            "LEFT JOIN location s ON s.id = l.location_id WHERE l.id = ?",
+            (found.label.id,)).fetchone()
+    else:
+        row = conn.execute(f"SELECT name FROM {found.label.table} WHERE id = ?",
+                           (found.label.id,)).fetchone()
+    return [(f"  {row[0]}", BLUE)] if row else [("  not in the database", ORANGE)]
+
+
+def act(bench: Bench, scans: list[scanner.Scan], again: bool = False) -> str:
+    """The r key: receive the vendor label in view, and/or shelve the current lot."""
+    vendor = [found for found in scans if found.part]
+    lots = [f.label.id for f in scans if f.label and f.label.table == "part_lot"]
+    shelves = [f.label.id for f in scans if f.label and f.label.table == "location"]
+    if len(vendor) + len(lots) > 1 or len(shelves) > 1:
+        return "Several labels in view: show one item, and at most one shelf"
+    done = []
+    try:
+        if vendor:
+            _, lot = intake.receive(bench.conn, vendor[0].code.payload, allow_duplicate=again)
+            bench.lot_id = lot["id"]
+            done.append(f"received lot {lot['id']}: {lot['quantity']} x {lot['lot_type']}")
+        elif lots:
+            bench.lot_id = lots[0]
+        if shelves and bench.lot_id is not None:
+            stock.write_lot(bench.conn, bench.lot_id, {"location_id": shelves[0]},
+                            stock.LotChange(MovementReason.MOVE, "Shelved at the bench"))
+            done.append(f"lot {bench.lot_id} -> shelf {shelves[0]}")
+        bench.conn.commit()
+    except (intake.DuplicateScan, ValueError, LookupError, sqlite3.Error) as error:
+        bench.conn.rollback()
+        return f"Not done: {error}" + (". Press R to receive it again"
+                                         if isinstance(error, intake.DuplicateScan) else "")
+    finally:
+        bench.notes.clear()
+    return "; ".join(done) or "Nothing to do: show a vendor label, a lot label or a shelf label"
+
+
+def print_target(bench: Bench, scans: list[scanner.Scan]) -> tuple[str, int] | str:
+    """What p prints: one of our labels in view (a lot first, as its label also carries the
+    part's code), then a vendor label in view (the newest lot received from it), then the
+    current lot. A string is the reason there is nothing to print."""
+    in_view = {found.label.table: found.label.id for found in scans if found.label}
+    if table := next((t for t in ("part_lot", "location", "part") if t in in_view), None):
+        return table, in_view[table]
+    vendor = [found.code.payload for found in scans if found.part]
+    if len(vendor) > 1:
+        return "Several vendor labels in view: show one"
+    if vendor:
+        lots = intake.received_lots(bench.conn, vendor[0])
+        return ("part_lot", lots[-1]) if lots else "That vendor label isn't received yet: press r"
+    if bench.lot_id is None:
+        return "Nothing to print: show a label, or receive a lot first"
+    return "part_lot", bench.lot_id
+
+
+def print_label(bench: Bench, scans: list[scanner.Scan]) -> str:
+    if isinstance(target := print_target(bench, scans), str):
+        return target
+    table, record_id = target
+    try:
+        error = label.try_print(bench.conn, table, record_id)
+    except LookupError as missing:
+        return f"Not printed: {missing}"
+    return f"print failed: {error}" if error else f"printed {label.code(table, record_id)}"
 
 
 def report_new(scans: list[scanner.Scan], seen: set[str]) -> None:
@@ -171,16 +288,19 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("source", nargs="?", default="0", help="camera index, image, video or URL")
     parser.add_argument("--captures", type=Path, default=Path("captures"))
+    parser.add_argument("--db", help=f"database to receive into (default: {db.DB_PATH})")
     args = parser.parse_args()
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    try:  # closing() stops the reader thread and releases the camera on any exit
-        with closing(frames(args.source)) as source:
-            run(source, args.captures)
+    try:  # closing() stops the reader thread, releases the camera and the database on any exit
+        with closing(db.connect(args.db)) as conn, closing(frames(args.source)) as source:
+            db.init_db(conn)
+            conn.commit()
+            run(source, args.captures, Bench(conn))
     finally:
         cv2.destroyAllWindows()
 
 
-def run(source: Iterator[np.ndarray], captures: Path) -> None:
+def run(source: Iterator[np.ndarray], captures: Path, bench: Bench) -> None:
     frame, scans, paused, fps, last, seen = None, [], False, 0.0, time.perf_counter(), set()
     while True:
         if not paused or frame is None:
@@ -193,7 +313,7 @@ def run(source: Iterator[np.ndarray], captures: Path) -> None:
         now = time.perf_counter()
         fps, last = 0.9 * fps + 0.1 / max(now - last, 1e-6), now
         status = f"{fps:4.1f} fps  decode {decode_ms:3.0f} ms  {frame.shape[1]}x{frame.shape[0]}"
-        cv2.imshow(WINDOW, compose(frame, scans, status + ("  PAUSED" if paused else "")))
+        cv2.imshow(WINDOW, compose(frame, scans, status + ("  PAUSED" if paused else ""), bench))
         key = cv2.waitKey(1) & 0xFF
         if key == ord("q") or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
             break
@@ -201,6 +321,12 @@ def run(source: Iterator[np.ndarray], captures: Path) -> None:
             paused = not paused
         if key == ord("s"):
             save(captures, frame, scans)
+        if key in (ord("r"), ord("R")):
+            bench.message = act(bench, scans, again=key == ord("R"))
+            print(bench.message)
+        if key == ord("p"):
+            bench.message = print_label(bench, scans)
+            print(bench.message)
 
 
 if __name__ == "__main__":
