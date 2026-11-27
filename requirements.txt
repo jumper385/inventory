@@ -1,4 +1,8 @@
 fastapi>=0.115
+numpy
+opencv-python
 pydantic>=2
 python-dotenv
+python-multipart
 uvicorn
+zxing-cpp>=3

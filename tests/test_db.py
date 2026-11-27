@@ -412,7 +412,7 @@ def test_init_rejects_newer_and_unversioned_legacy_schemas():
 
 def test_init_rejects_incompatible_versioned_schema():
     conn = db.connect(":memory:")
-    conn.execute("PRAGMA user_version = 1")
+    conn.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION}")
     conn.execute("CREATE TABLE category (id INTEGER PRIMARY KEY, name TEXT)")
     with pytest.raises(ValueError, match="incompatible"):
         db.init_db(conn)

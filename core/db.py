@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 DB_PATH = os.getenv("INVENTORY_DB", "inventory.sqlite3")
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class LotStatus(StrEnum):
@@ -170,6 +170,7 @@ _SCHEMA = (
                 (typeof(tape_width_mm) = 'integer' AND tape_width_mm > 0)
             ),
             order_ref TEXT,
+            raw_scan TEXT,
             created_at TEXT NOT NULL DEFAULT ({_TIMESTAMP}),
             updated_at TEXT NOT NULL DEFAULT ({_TIMESTAMP}),
             UNIQUE (id, part_id),

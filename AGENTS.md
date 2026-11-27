@@ -14,11 +14,16 @@ scan a label, and the server tells you what it is, where it lives, and where it 
 - The SQLite file path is set in `core/db.py`. Tests must use a temporary/in-memory DB, never the real file.
 - Set `INVENTORY_DB` in the environment or `.env` to override the default `inventory.sqlite3`.
   The parent directory must already exist. Imports do not initialize or open the database.
-- Initialization uses schema version 1 (`PRAGMA user_version`). Unsupported or incompatible databases fail
+- Initialization uses schema version 2 (`PRAGMA user_version`; v2 added `part_lot.raw_scan`). Unsupported or incompatible databases fail
   explicitly; they are never reset or silently migrated. Back up existing data before a future migration.
 - `GET /health` returns `status` and `database` (`initialized`, `schema_version`, `missing_tables`).
   It returns 200 only for an initialized, supported schema, otherwise 503; checking health does not initialize tables.
 - Interactive API documentation is available at `/docs`.
+- Live scanner debug window: `python scripts/scan_live.py [camera index | image | video | URL]`
+  (q quit, space pause, s save frame + payloads to the git-ignored `captures/`). Needs the GUI `opencv-python`.
+- Import from Part-DB: `python scripts/import_partdb.py <copy of Part-DB app.db> [--db target] [--dry-run]`.
+  Keeps Part-DB IDs for categories, locations, parts, vendor parts and lots so printed labels stay valid; the
+  target must be empty. Footprints, parameters, attachments, prices, projects and Part-DB's log are not imported.
 
 ## Code Style
 - Unbelievably small and minimalist codebase. Prefer deleting code to adding it.
@@ -42,10 +47,14 @@ root/
 |  |- location.py    location / category tree operations and cycle protection
 |  |- category.py    category path entry point
 |  |- project.py     projects, BoMs, and shortfall / order planning
-|  |- scanner.py     label photo -> common structured part record
+|  |- scanner/       label photo / scanned text -> common structured part record
+|  |  |- image.py    image -> DataMatrix / QR codes with bounding boxes (OpenCV + zxing-cpp)
+|  |  |- ecia.py     shared ECIA (ISO/IEC 15434 format 06) field parser + generic fallback
+|  |  |- <vendor>.py one parser per vendor (digikey.py, mouser.py, ...)
 |  |- vendor.py      vendor API search (Digi-Key, Mouser, ...) -> part / vendor_part
 |  |- label.py       label generation for the Brother QL-700
 |- flows/            user flows = API endpoints; thin, call into core/
+|- scripts/          developer tools: scan_live.py (live scanner view), import_partdb.py (one-off import)
 |- tests/            bring-up and regression tests; one test file per flow at minimum
 ```
 
@@ -80,13 +89,21 @@ root/
   the project's only access point into the inventory system.
 - Key questions `project.py` answers: what does project X need for N boards, what do I have, and what do I need to order.
 
-### core/scanner.py
+### core/scanner/
 Turns photos of part labels into one structured, ingestible record (a dataclass), regardless of vendor.
-- Supported first: Digi-Key, LCSC, Mouser, Avnet. Manufacturer reel labels (TI, Stackpole, ...) are added the same way.
-- Core capability: reliable 2D DataMatrix and QR decoding. First milestone: detect QR / DataMatrix codes in an image
-  and return their bounding boxes and decoded payloads.
-- Each vendor is a small parser function: `payload -> ScannedPart | None`. Adding a vendor = adding one parser.
-- Output fields at minimum: `mpn`, `manufacturer`, `vendor`, `vendor_pn`, `quantity`, `order_ref` (if present), `raw`.
+- Implemented: DataMatrix / QR / Code 128 detection with bounding boxes and payloads (`decode`), Digi-Key, Mouser
+  and LCSC parsers, and a generic ECIA fallback (`vendor = "other"`). Still to add: Avnet, manufacturer reel labels
+  (e.g. TI). `scan` also resolves our own labels (`Scan.label`, see core/label.py).
+- Decoding uses zxing-cpp's `Plain` text mode so ECIA separators (RS `\x1e`, GS `\x1d`, EOT `\x04`) survive;
+  `ecia.fields` also accepts the Unicode control pictures (`␞ ␝ ␄`) that other readers emit.
+- Each vendor is one module with `parse(payload) -> ScannedPart | None`, listed in `PARSERS` in
+  `core/scanner/__init__.py`. The first match wins, so the generic fallback stays last.
+  ECIA vendors call `ecia.fields` (DI -> value) and `ecia.part`, overriding which DIs hold `vendor_pn` / `order_ref`.
+- Vendor detection is heuristic: Digi-Key by its internal `11Z`-`20Z` DIs or a `-ND` part number; Mouser by a
+  leading `>` or `11K` + `14K`. Verify against real labels and add fixtures when a label misparses.
+- Real-label findings: Digi-Key's `P` may be the customer's own reference, so `30P` (Digi-Key PN) wins when present;
+  Mouser labels carry no Mouser part number; LCSC uses a QR `{pc:C123,pm:<MPN>,qty:..,on:<order>,...}`.
+- Output fields: `vendor`, `mpn`, `manufacturer`, `vendor_pn`, `quantity`, `order_ref` (if present), `raw`.
 
 ### core/vendor.py
 New-part search. Vendors such as Mouser and Digi-Key have APIs that can be queried by search string. Results
@@ -100,6 +117,8 @@ Generates labels for the Brother QL-700 using the Brother Python printing librar
   to say "it's going in here".
 - Barcode payloads are prefixed so a scan is self-describing: `L<id>` = part_lot, `P<id>` = part, `S<id>` = location
   (storage), `B<id>` = build session. Any endpoint that accepts a scan can resolve the prefix.
+- `read_label` also accepts the Part-DB-era format `L_00000000000012` (underscore, zero padded), so labels printed
+  before the import keep working.
 
 ## Tables
 Keep this section in sync with the schema in `core/db.py`. Tables have `id INTEGER PRIMARY KEY` except the
@@ -112,7 +131,7 @@ append-only movements have `created_at`. Tree roots are unique by name as well a
 | `location` | `name`, `parent_id → location`, `slot_kind`, `tape_width_mm?`, `pnp_slot?`, `accepts_cut_tape`, `max_lots?` | `UNIQUE(parent_id, name)`; `slot_kind`: `standard \| reel \| pnp_feeder` |
 | `part` | `name`, `mpn?`, `manufacturer?`, `description?`, `category_id → category` | `UNIQUE(manufacturer, mpn)` |
 | `vendor_part` | `part_id → part`, `vendor`, `vendor_pn`, `url?` | `UNIQUE(vendor, vendor_pn)` |
-| `part_lot` | `part_id → part`, `vendor_part_id? → vendor_part`, `location_id? → location`, `quantity`, `status`, `lot_type`, `tape_width_mm?`, `order_ref?` | `quantity` must equal the sum of its movements |
+| `part_lot` | `part_id → part`, `vendor_part_id? → vendor_part`, `location_id? → location`, `quantity`, `status`, `lot_type`, `tape_width_mm?`, `order_ref?`, `raw_scan?` | `quantity` must equal the sum of its movements; `raw_scan` is the vendor label text, byte for byte |
 | `stock_movement` | `part_lot_id → part_lot`, `reason`, `qty_delta`, `from_location_id?`, `to_location_id?`, `from_status?`, `to_status?`, `build_session_id?`, `note?` | append-only; `reason`: `intake \| move \| consume \| adjust \| status` |
 | `project` | `name`, `description?` | `UNIQUE(name)` |
 | `project_part` | `project_id → project`, `designator`, `note?` | `UNIQUE(project_id, designator)` |
@@ -180,7 +199,17 @@ Endpoints are thin: parse input, call `core/`, return output. Business logic liv
   HTTP requests commit on success and roll back on failure. Missing records return 404, invalid input 422,
   and uniqueness/reference conflicts 409. Stock state and its movement are written atomically.
 
-The remaining flows describe the planned higher-level features; vendor search, scanning, printing, allocation,
+### Scan a label (implemented)
+- Trigger: a vendor label (or anything with a DataMatrix / QR code) needs identifying.
+- Input: a photo upload, or the text a handheld 2D scanner typed.
+- Steps: 1. photograph or scan the label; 2. read the decoded codes and parsed part records.
+- Output: `POST /scan/image` (multipart `file`) returns `[{code: {format, payload, box}, part, label}]`;
+  `POST /scan/text` (`{"payload": ...}`) returns `{label, part}`. `label` is `{table, id}` for our own labels,
+  `part` the parsed vendor label; either is null when it doesn't apply.
+  Unreadable images return 422.
+- Writes: none. Matching / creating parts and lots from a scan belongs to the intake flow.
+
+The remaining flows describe the planned higher-level features; vendor search, scan-driven intake, printing, allocation,
 putaway suggestions, and build-session behavior are not part of the barebones CRUD implementation.
 
 ### Create a new part

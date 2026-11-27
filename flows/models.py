@@ -1,6 +1,6 @@
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
 
 from core.db import LotStatus, LotType, MovementReason, SlotKind
 
@@ -8,6 +8,8 @@ ID = Annotated[int, Field(gt=0)]
 Positive = Annotated[int, Field(gt=0)]
 Quantity = Annotated[int, Field(ge=0)]
 Name = Annotated[str, Field(min_length=1)]
+# Scanned text is kept byte for byte: Python counts the ECIA separators as whitespace.
+Raw = Annotated[str, StringConstraints(strip_whitespace=False, min_length=1)]
 
 
 class Payload(BaseModel):
@@ -95,6 +97,7 @@ class LotCreate(Payload):
     vendor_part_id: ID | None = None
     tape_width_mm: Positive | None = None
     order_ref: str | None = None
+    raw_scan: Raw | None = None
     note: str | None = None
 
 

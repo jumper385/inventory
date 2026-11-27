@@ -16,7 +16,7 @@ FIELDS: dict[Table, set[str]] = {
     "vendor_part": {"part_id", "vendor", "vendor_pn", "url"},
     "part_lot": {
         "part_id", "vendor_part_id", "location_id", "quantity", "status",
-        "lot_type", "tape_width_mm", "order_ref",
+        "lot_type", "tape_width_mm", "order_ref", "raw_scan",
     },
 }
 
@@ -72,7 +72,8 @@ def list_records(
 
 
 def _insert(conn: sqlite3.Connection, table: Table, values: Mapping[str, object]) -> int:
-    _validate(table, values)
+    # An explicit id is allowed on insert only, so imports can keep their original IDs.
+    _validate(table, {key: value for key, value in values.items() if key != "id"})
     if not values:
         raise ValueError("No fields supplied")
     columns = ", ".join(values)

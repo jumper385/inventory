@@ -119,12 +119,12 @@ def receive_lot(
     lot_type: LotType = LotType.OTHER, status: LotStatus = LotStatus.ACTIVE,
     location_id: int | None = None, vendor_part_id: int | None = None,
     tape_width_mm: int | None = None, order_ref: str | None = None,
-    note: str | None = None,
+    raw_scan: str | None = None, note: str | None = None,
 ) -> int:
     return write_lot(conn, None, {
         "part_id": part_id, "quantity": quantity, "lot_type": lot_type,
         "status": status, "location_id": location_id, "vendor_part_id": vendor_part_id,
-        "tape_width_mm": tape_width_mm, "order_ref": order_ref,
+        "tape_width_mm": tape_width_mm, "order_ref": order_ref, "raw_scan": raw_scan,
     }, LotChange(MovementReason.INTAKE, note))["id"]
 
 

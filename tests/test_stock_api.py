@@ -107,3 +107,11 @@ def test_openapi_documents_all_crud_routes(client):
         assert {"get", "post"} <= paths[f"/{resource}"].keys()
         assert {"get", "patch", "delete"} <= paths[f"/{resource}/{{record_id}}"].keys()
     assert "/health" in paths
+
+
+def test_lot_raw_scan_is_stored_exactly(client):
+    part = client.post("/parts", json={"name": "NE555DR"}).json()["id"]
+    raw = "[)>\x1e06\x1dQ5\x1e\x04"
+    lot = client.post("/lots", json={"part_id": part, "quantity": 5, "raw_scan": raw})
+    assert lot.status_code == 201
+    assert client.get(f"/lots/{lot.json()['id']}").json()["raw_scan"] == raw
