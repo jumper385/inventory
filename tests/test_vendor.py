@@ -134,6 +134,28 @@ def test_enrich_part_reports_api_failure_and_no_match(db_conn, monkeypatch):
     assert db_conn.execute("SELECT count(*) FROM vendor_part").fetchone()[0] == 0
 
 
+def test_vendor_search_api(client, monkeypatch):
+    monkeypatch.setattr(vendor, "search", lambda query, limit=10: [mouser.offer(MOUSER_PART)])
+    response = client.get("/vendors/search", params={"q": "OPA277"})
+    assert response.status_code == 200
+    [offer] = response.json()
+    assert offer["vendor_pn"] == "595-OPA277UA"
+    assert offer["raw"]["ManufacturerPartNumber"] == "OPA277UA"  # raw product JSON included
+    assert client.get("/vendors/search", params={"q": ""}).status_code == 422
+
+
+def test_enrich_api_and_dry_run(client, monkeypatch):
+    part = client.post("/parts", json={"name": "OPA277UA", "mpn": "OPA277UA"}).json()
+    monkeypatch.setattr(vendor, "search", lambda query, limit=10: [mouser.offer(MOUSER_PART)])
+    dry = client.post(f"/vendors/enrich/{part['id']}", params={"dry_run": True})
+    assert "mouser 595-OPA277UA" in dry.json()["note"]
+    assert client.get("/vendor-parts").json() == []  # rolled back
+    real = client.post(f"/vendors/enrich/{part['id']}")
+    assert "mouser 595-OPA277UA" in real.json()["note"]
+    assert client.get("/vendor-parts").json()[0]["vendor_pn"] == "595-OPA277UA"
+    assert client.post("/vendors/enrich/999").status_code == 404
+
+
 def test_digikey_token_is_reused_until_expiry(monkeypatch):
     monkeypatch.setenv("DIGIKEY_CLIENT_ID", "cid")
     monkeypatch.setenv("DIGIKEY_CLIENT_SECRET", "secret")

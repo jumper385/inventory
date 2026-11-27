@@ -20,17 +20,20 @@ scan a label, and the server tells you what it is, where it lives, and where it 
   It returns 200 only for an initialized, supported schema, otherwise 503; checking health does not initialize tables.
 - Interactive API documentation is available at `/docs`.
 - Live scanner and intake bench: `python scripts/scan_live.py [camera index | image | video | URL]`.
+  The bench is an API client: it talks to the running server (`--api`, default http://127.0.0.1:8000),
+  so start `uvicorn app:app` first; printing happens on the server's printer.
   r receives the vendor label in view (and shelves it when a shelf label is in view), a (or R) receives a repeat label,
-  e enriches the part in view (a part / lot label or a received vendor label) from the vendor APIs,
+  e enriches the part in view (a part / lot label or a received vendor label) via `POST /vendors/enrich`,
   p prints the label of what's in view: a lot / shelf / part label, or a received vendor label's
   lot (else the current lot), s saves the frame + payloads to the git-ignored `captures/`, q quits.
-  Writes to `INVENTORY_DB` unless `--db` is given. Needs the GUI `opencv-python`.
+  Needs the GUI `opencv-python` and `httpx` (dev requirements).
 - Printing: set `BROTHER_QL_PRINTER` (e.g. `usb://0x04f9:0x2042`; find it with `brother_ql -b pyusb discover`),
   optionally `BROTHER_QL_MODEL` (QL-700) and `BROTHER_QL_LABEL` (62), in the environment or `.env`.
 - Import from Part-DB: `python scripts/import_partdb.py <copy of Part-DB app.db> [--db target] [--dry-run]`.
   Keeps Part-DB IDs for categories, locations, parts, vendor parts and lots so printed labels stay valid; the
   target must be empty. Footprints, parameters, attachments, prices, projects and Part-DB's log are not imported.
-- Backfill part details from the vendor APIs: `python scripts/enrich_parts.py [--dry-run] [--db target]`.
+- Backfill part details from the vendor APIs: `python scripts/enrich_parts.py [--dry-run] [--url base]`.
+  An HTTP client of the running server: walks `GET /parts` and posts each to `/vendors/enrich/{id}`.
   One keyword search per configured vendor per part, so a full run costs parts × vendors API calls
   (free Mouser keys are rate-limited).
 
@@ -256,6 +259,18 @@ Endpoints are thin: parse input, call `core/`, return output. Business logic liv
 - Writes: `part`, `vendor_part`, `part_lot`, `stock_movement (intake)`, optionally `category`; the bench's shelf
   scan adds `stock_movement (move)`.
 
+### Search vendor catalogues and enrich parts (implemented)
+- Trigger: a part needs its details filled (description, manufacturer, vendor PNs) or you want to
+  see what a vendor sells before creating a part.
+- Input: a search string, or a part ID for enrichment.
+- Output: `GET /vendors/search?q=...&limit=` returns `Offer`s including the vendor's raw product
+  JSON; `POST /vendors/enrich/{part_id}[?dry_run=true]` fills the part's missing
+  description/manufacturer and adds a `vendor_part` per vendor with the exact MPN, returning
+  `{note}`. The API is the centre: the bench (`e` key, and intake itself) and
+  `scripts/enrich_parts.py` exercise these endpoints rather than calling `core/vendor` directly.
+- Writes: none for search; enrich writes `part` and `vendor_part` (no stock movement: no stock
+  state changes).
+
 ### Print labels (implemented)
 - Trigger: a lot, part or location needs a (new) label.
 - Output: `GET /labels/{part|part_lot|location}/{id}.png` previews; `POST .../print` prints (503 with the
@@ -267,8 +282,8 @@ and build-session behavior are not implemented yet.
 
 ### Create a new part
 - Trigger: a new part is needed that isn't in the system yet.
-- Input: an MPN / search string, or a scanned vendor label. (Vendor search works in
-  `core/vendor`; the flow endpoint is not built yet.)
+- Input: an MPN / search string, or a scanned vendor label. (Search is live at
+  `GET /vendors/search`; the pick-and-create endpoint is not built yet.)
 - Steps: 1. search vendors (or parse the scan); 2. pick the result; 3. confirm/enter the category path.
 - Output: the `part` (and `vendor_part`s), created or matched to an existing one.
 - Writes: `part`, `vendor_part`, `category` (if new branches).

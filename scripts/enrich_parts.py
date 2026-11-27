@@ -1,41 +1,48 @@
-"""Backfill part details and vendor parts from the vendor APIs.
+"""Backfill part details and vendor parts from the vendor APIs, through the running server.
 
-    python scripts/enrich_parts.py                  # every part with an MPN
-    python scripts/enrich_parts.py --dry-run        # show what would change, write nothing
+    python scripts/enrich_parts.py                              # every part with an MPN
+    python scripts/enrich_parts.py --dry-run                    # show what would change
+    python scripts/enrich_parts.py --url http://192.168.1.10:8000
 
-One keyword search per configured vendor per part, so a full run costs
+The server does the searching and writing (POST /vendors/enrich/{id}); this script just walks
+GET /parts. One keyword search per configured vendor per part, so a full run costs
 parts x vendors API calls (free Mouser keys are rate-limited).
-Writes to INVENTORY_DB (inventory.sqlite3) unless --db says otherwise.
 """
 
 import argparse
 import sys
-from contextlib import closing
 from pathlib import Path
 
+import httpx
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # allow `python scripts/...`
-from core import db, vendor  # noqa: E402
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    parser.add_argument("--db", help=f"database to enrich (default: {db.DB_PATH})")
+    parser.add_argument("--url", default="http://127.0.0.1:8000",
+                        help="base URL of the running inventory server")
     parser.add_argument("--dry-run", action="store_true",
-                        help="print the changes, then roll them back")
+                        help="the server computes the changes, then rolls them back")
     args = parser.parse_args()
-    with closing(db.connect(args.db)) as conn:
-        db.init_db(conn)
-        parts = conn.execute(
-            "SELECT id, name FROM part WHERE mpn IS NOT NULL ORDER BY id").fetchall()
-        for part in parts:
-            note = vendor.enrich_part(conn, part["id"])
-            print(f"part {part['id']:>3} {part['name']}: {note or 'no exact MPN match'}")
-        if args.dry_run:
-            conn.rollback()
-            print("dry run: rolled back")
-        else:
-            conn.commit()
-            print(f"committed ({len(parts)} parts)")
+    http = httpx.Client(base_url=args.url.rstrip("/"), timeout=60)
+    parts, offset = [], 0
+    while True:
+        page = http.get("/parts", params={"limit": 1000, "offset": offset})
+        page.raise_for_status()
+        if not (batch := page.json()):
+            break
+        parts += batch
+        offset += len(batch)
+    count = 0
+    for part in parts:
+        if not part["mpn"]:
+            continue
+        count += 1
+        note = http.post(f"/vendors/enrich/{part['id']}",
+                         params={"dry_run": args.dry_run}).json()["note"]
+        print(f"part {part['id']:>3} {part['name']}: {note or 'up to date / no match'}")
+    print(f"{'dry run: rolled back' if args.dry_run else 'committed'} ({count} parts)")
 
 
 if __name__ == "__main__":

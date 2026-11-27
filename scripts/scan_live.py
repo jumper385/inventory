@@ -19,12 +19,12 @@ Keys:
            already received (prints its lot); with nothing in view, the current lot
     space  pause    s  save the raw frame + payloads to captures/    q  quit
 New payloads are also printed to the terminal once each, so they can be copied.
-Writes go to INVENTORY_DB (inventory.sqlite3) unless --db says otherwise.
+All reads and writes go through the running server's API (start it: uvicorn app:app);
+--api says where it lives. Printing happens on the server's printer.
 """
 
 import argparse
 import os
-import sqlite3
 import sys
 import textwrap
 import threading
@@ -36,11 +36,11 @@ from datetime import datetime
 from pathlib import Path
 
 import cv2
+import httpx
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))  # allow `python scripts/scan_live.py`
-from core import db, intake, label, records, scanner, stock, vendor  # noqa: E402
-from core.db import MovementReason  # noqa: E402
+from core import scanner  # noqa: E402
 from core.scanner import ecia  # noqa: E402
 
 WINDOW = "scanner"
@@ -170,104 +170,147 @@ def compose(frame: np.ndarray, scans: list[scanner.Scan], status: str, bench: Be
 Lines = list[tuple[str, tuple]]
 
 
+class ApiError(RuntimeError):
+    """The server refused a call (status + decoded body) or couldn't be reached (None)."""
+
+    def __init__(self, status: int | None, body: dict):
+        self.status, self.body = status, body
+        detail = body.get("detail", body)
+        super().__init__(f"{status}: {detail}" if status else str(detail))
+
+
+class Api:
+    """The bench's only access to the inventory: the running server's HTTP API."""
+
+    def __init__(self, client: httpx.Client):
+        self.client = client
+
+    def get(self, path: str, **params):
+        return self._call("GET", path, params=params or None)
+
+    def post(self, path: str, body: dict | None = None, **params):
+        return self._call("POST", path, json=body or {}, params=params or None)
+
+    def patch(self, path: str, body: dict):
+        return self._call("PATCH", path, json=body)
+
+    def _call(self, method: str, path: str, **kwargs):
+        try:
+            response = self.client.request(method, path, **kwargs)
+        except httpx.ConnectError as error:
+            raise ApiError(None, {"detail": f"cannot reach the server: {error}"}) from error
+        if response.status_code >= 400:
+            try:
+                body = response.json()
+            except ValueError:
+                body = {"detail": response.text}
+            raise ApiError(response.status_code, body)
+        return response.json()
+
+
 @dataclass
 class Bench:
-    """Intake state: the database, and the lot that a shelf scan would put away."""
-    conn: sqlite3.Connection
+    """Intake state: the API, and the lot that a shelf scan would put away."""
+    api: Api
     lot_id: int | None = None
     message: str = "r receive / shelve   a receive again   e enrich   p print label"
     notes: dict[str, Lines] = field(default_factory=dict)   # payload -> panel lines
 
     def describe(self, found: scanner.Scan) -> Lines:
         if found.code.payload not in self.notes:
-            self.notes[found.code.payload] = record_lines(self.conn, found)
+            self.notes[found.code.payload] = record_lines(self.api, found)
         return self.notes[found.code.payload]
 
-
-def record_lines(conn: sqlite3.Connection, found: scanner.Scan) -> Lines:
-    """What the database knows about a code, or what receiving it would do."""
+def record_lines(api: Api, found: scanner.Scan) -> Lines:
+    """What the server knows about a code, or what receiving it would do."""
     if found.part:
         try:
-            plan = intake.plan(conn, found.code.payload)
-        except ValueError as error:
-            return [(f"  {error}", ORANGE)]
-        target = "new part" if plan.part_id is None else f"part {plan.part_id} by {plan.match}"
-        lines = [(f"  r -> {target}: {plan.quantity} x {plan.lot_type}", GREEN)]
-        if plan.duplicate_lot_ids:
-            lines.append((f"  ALREADY RECEIVED as lot {plan.duplicate_lot_ids} (a = again)", ORANGE))
-        if plan.other_part_ids:
-            lines.append((f"  same MPN also on part {plan.other_part_ids}", ORANGE))
+            plan = api.post("/intake/preview", {"payload": found.code.payload})
+        except ApiError as error:
+            return [(f"  {error.body.get('detail', error)}", ORANGE)]
+        target = ("new part" if plan["part_id"] is None
+                  else f"part {plan['part_id']} by {plan['match']}")
+        lines = [(f"  r -> {target}: {plan['quantity']} x {plan['lot_type']}", GREEN)]
+        if plan["duplicate_lot_ids"]:
+            lines.append((f"  ALREADY RECEIVED as lot {plan['duplicate_lot_ids']} (a = again)",
+                          ORANGE))
+        if plan["other_part_ids"]:
+            lines.append((f"  same MPN also on part {plan['other_part_ids']}", ORANGE))
         return lines
     if found.label is None or found.label.table == "build_session":
         return []
-    if found.label.table == "part_lot":
-        row = conn.execute(
-            "SELECT p.name || ', ' || l.quantity || ' @ ' || coalesce(s.name, 'no location') "
-            "FROM part_lot l JOIN part p ON p.id = l.part_id "
-            "LEFT JOIN location s ON s.id = l.location_id WHERE l.id = ?",
-            (found.label.id,)).fetchone()
-    else:
-        row = conn.execute(f"SELECT name FROM {found.label.table} WHERE id = ?",
-                           (found.label.id,)).fetchone()
-    return [(f"  {row[0]}", BLUE)] if row else [("  not in the database", ORANGE)]
+    try:
+        if found.label.table == "part_lot":
+            lot = api.get(f"/lots/{found.label.id}")
+            part = api.get(f"/parts/{lot['part_id']}")
+            where = (api.get(f"/locations/{lot['location_id']}")["name"]
+                     if lot["location_id"] else "no location")
+            name = f"{part['name']}, {lot['quantity']} @ {where}"
+        else:
+            name = api.get(f"/{found.label.table}s/{found.label.id}")["name"]
+    except ApiError as error:
+        if error.status == 404:
+            return [("  not in the database", ORANGE)]
+        return [(f"  server: {error}", ORANGE)]
+    return [(f"  {name}", BLUE)]
 
 
 def act(bench: Bench, scans: list[scanner.Scan], again: bool = False) -> str:
     """The r key: receive the vendor label in view, and/or shelve the current lot."""
-    vendor = [found for found in scans if found.part]
+    found_vendor = [found for found in scans if found.part]
     # Sets: our labels carry their own code twice (Code 128 and DataMatrix).
     lots = sorted({f.label.id for f in scans if f.label and f.label.table == "part_lot"})
     shelves = sorted({f.label.id for f in scans if f.label and f.label.table == "location"})
-    if len(vendor) + len(lots) > 1 or len(shelves) > 1:
+    if len(found_vendor) + len(lots) > 1 or len(shelves) > 1:
         return "Several labels in view: show one item, and at most one shelf"
     done = []
     try:
-        if vendor:
-            _, lot, note = intake.receive(bench.conn, vendor[0].code.payload,
-                                          allow_duplicate=again)
+        if found_vendor:
+            body = {"payload": found_vendor[0].code.payload, "allow_duplicate": again}
+            if shelves:
+                body["location_id"] = shelves[0]  # the intake movement carries the shelf
+            result = bench.api.post("/intake", body)
+            lot = result["lot"]
             bench.lot_id = lot["id"]
             done.append(f"received lot {lot['id']}: {lot['quantity']} x {lot['lot_type']}")
-            if note:
-                done.append(f"enriched: {note}")
+            if result["enrichment"]:
+                done.append(f"enriched: {result['enrichment']}")
         elif lots:
             bench.lot_id = lots[0]
         if shelves and bench.lot_id is not None:
-            stock.write_lot(bench.conn, bench.lot_id, {"location_id": shelves[0]},
-                            stock.LotChange(MovementReason.MOVE, "Shelved at the bench"))
-            done.append(f"lot {bench.lot_id} -> shelf {shelves[0]}")
-        bench.conn.commit()
-    except (intake.DuplicateScan, ValueError, LookupError, sqlite3.Error) as error:
-        bench.conn.rollback()
-        return f"Not done: {error}" + (". Same reel? Leave it. A second reel? Press a"
-                                         if isinstance(error, intake.DuplicateScan) else "")
+            if found_vendor:
+                done.append(f"lot {bench.lot_id} -> shelf {shelves[0]}")  # done by the intake
+            else:
+                bench.api.patch(f"/lots/{bench.lot_id}", {
+                    "location_id": shelves[0], "reason": "move", "note": "Shelved at the bench"})
+                done.append(f"lot {bench.lot_id} -> shelf {shelves[0]}")
+    except ApiError as error:
+        if error.status == 409 and "lot_ids" in error.body:
+            return f"Not done: {error.body['detail']}. Same reel? Leave it. A second reel? Press a"
+        return f"Not done: {error}"
     finally:
         bench.notes.clear()
     return "; ".join(done) or "Nothing to do: show a vendor label, a lot label or a shelf label"
 
 
 def enrich_view(bench: Bench, scans: list[scanner.Scan]) -> str:
-    """The e key: enrich the part in view from the vendor APIs."""
+    """The e key: enrich the part in view from the vendor APIs (via the server)."""
     part_ids = set()
-    for found in scans:
-        if found.part:
-            try:
-                part_id = intake.plan(bench.conn, found.code.payload).part_id
-            except ValueError:
-                part_id = None
-            if part_id is None:
-                return "That label's part doesn't exist yet: press r to receive it"
-            part_ids.add(part_id)
-        elif found.label and found.label.table == "part":
-            part_ids.add(found.label.id)
-        elif found.label and found.label.table == "part_lot":
-            part_ids.add(records.get(bench.conn, "part_lot", found.label.id)["part_id"])
-    if len(part_ids) != 1:
-        return "Show one part, lot or received vendor label to enrich"
     try:
-        note = vendor.enrich_part(bench.conn, part_ids.pop())
-        bench.conn.commit()
-    except (LookupError, sqlite3.Error) as error:
-        bench.conn.rollback()
+        for found in scans:
+            if found.part:
+                plan = bench.api.post("/intake/preview", {"payload": found.code.payload})
+                if plan["part_id"] is None:
+                    return "That label's part doesn't exist yet: press r to receive it"
+                part_ids.add(plan["part_id"])
+            elif found.label and found.label.table == "part":
+                part_ids.add(found.label.id)
+            elif found.label and found.label.table == "part_lot":
+                part_ids.add(bench.api.get(f"/lots/{found.label.id}")["part_id"])
+        if len(part_ids) != 1:
+            return "Show one part, lot or received vendor label to enrich"
+        note = bench.api.post(f"/vendors/enrich/{part_ids.pop()}")["note"]
+    except ApiError as error:
         return f"Not enriched: {error}"
     bench.notes.clear()
     return f"enriched: {note}" if note else "No exact MPN match on the vendor APIs"
@@ -280,11 +323,12 @@ def print_target(bench: Bench, scans: list[scanner.Scan]) -> tuple[str, int] | s
     in_view = {found.label.table: found.label.id for found in scans if found.label}
     if table := next((t for t in ("part_lot", "location", "part") if t in in_view), None):
         return table, in_view[table]
-    vendor = [found.code.payload for found in scans if found.part]
-    if len(vendor) > 1:
+    found_vendor = [found.code.payload for found in scans if found.part]
+    if len(found_vendor) > 1:
         return "Several vendor labels in view: show one"
-    if vendor:
-        lots = intake.received_lots(bench.conn, vendor[0])
+    if found_vendor:
+        plan = bench.api.post("/intake/preview", {"payload": found_vendor[0]})
+        lots = plan["duplicate_lot_ids"]
         return ("part_lot", lots[-1]) if lots else "That vendor label isn't received yet: press r"
     if bench.lot_id is None:
         return "Nothing to print: show a label, or receive a lot first"
@@ -296,10 +340,10 @@ def print_label(bench: Bench, scans: list[scanner.Scan]) -> str:
         return target
     table, record_id = target
     try:
-        error = label.try_print(bench.conn, table, record_id)
-    except LookupError as missing:
-        return f"Not printed: {missing}"
-    return f"print failed: {error}" if error else f"printed {label.code(table, record_id)}"
+        result = bench.api.post(f"/labels/{table}/{record_id}/print")
+    except ApiError as error:
+        return f"Not printed: {error.body.get('detail', error)}"
+    return f"printed {result['printed']}"
 
 
 def report_new(scans: list[scanner.Scan], seen: set[str]) -> None:
@@ -323,14 +367,18 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("source", nargs="?", default="0", help="camera index, image, video or URL")
     parser.add_argument("--captures", type=Path, default=Path("captures"))
-    parser.add_argument("--db", help=f"database to receive into (default: {db.DB_PATH})")
+    parser.add_argument("--api", default="http://127.0.0.1:8000",
+                        help="base URL of the running inventory server")
     args = parser.parse_args()
+    api = Api(httpx.Client(base_url=args.api.rstrip("/"), timeout=30))
+    try:
+        api.get("/health")  # fail fast when the server is down or the schema unsupported
+    except ApiError as error:
+        raise SystemExit(f"Server at {args.api} is not ready: {error}\nStart it: uvicorn app:app")
     cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
-    try:  # closing() stops the reader thread, releases the camera and the database on any exit
-        with closing(db.connect(args.db)) as conn, closing(frames(args.source)) as source:
-            db.init_db(conn)
-            conn.commit()
-            run(source, args.captures, Bench(conn))
+    try:  # closing() stops the reader thread and releases the camera on any exit
+        with closing(frames(args.source)) as source:
+            run(source, args.captures, Bench(api))
     finally:
         cv2.destroyAllWindows()
 

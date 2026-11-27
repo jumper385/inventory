@@ -1,8 +1,11 @@
+"""The intake bench against the API it drives (in-process via the test client)."""
+
 import numpy as np
 import pytest
 
-from core import label, location, scanner, stock
+from core import label, scanner, vendor
 from core.scanner.record import Code, Scan
+from core.vendor.record import Offer
 from scripts import scan_live
 from tests.test_intake import DIGIKEY_REEL, MOUSER
 
@@ -15,25 +18,21 @@ def seen(*payloads: str) -> list[Scan]:
 
 
 @pytest.fixture
-def bench(db_conn):
-    return scan_live.Bench(db_conn)
+def bench(client):
+    return scan_live.Bench(scan_live.Api(client))
 
 
 @pytest.fixture
-def shelf(db_conn):
-    return location.create_path(db_conn, "location", "Archive->B0")
+def shelf(client):
+    return client.post("/locations/path", json={"path": "Archive->B0"}).json()["id"]
 
 
-def lot_row(bench, lot_id):
-    return bench.conn.execute("SELECT * FROM part_lot WHERE id = ?", (lot_id,)).fetchone()
-
-
-def test_r_receives_and_shelves_in_one_press(bench, shelf):
+def test_r_receives_and_shelves_in_one_press(bench, shelf, client):
     message = scan_live.act(bench, seen(DIGIKEY_REEL, label.code("location", shelf)))
     assert message == f"received lot 1: 5000 x reel; lot 1 -> shelf {shelf}"
-    bench.conn.rollback()  # act committed; nothing left to roll back
-    assert lot_row(bench, 1)["location_id"] == shelf
-    assert [m["reason"] for m in stock.lot_history(bench.conn, 1)] == ["intake", "move"]
+    assert client.get("/lots/1").json()["location_id"] == shelf
+    [movement] = client.get("/lots/1/movements").json()
+    assert (movement["reason"], movement["to_location_id"]) == ("intake", shelf)
 
 
 def test_repeat_label_needs_capital_r(bench):
@@ -42,29 +41,43 @@ def test_repeat_label_needs_capital_r(bench):
     assert scan_live.act(bench, seen(DIGIKEY_REEL), again=True).startswith("received lot 2")
 
 
-def test_shelf_scan_puts_away_the_current_or_scanned_lot(bench, shelf, db_conn):
-    other = location.create_path(db_conn, "location", "Archive->B1")
+def test_shelf_scan_puts_away_the_current_or_scanned_lot(bench, shelf, client):
+    other = client.post("/locations/path", json={"path": "Archive->B1"}).json()["id"]
     scan_live.act(bench, seen(MOUSER))
     assert scan_live.act(bench, seen(label.code("location", shelf))) == f"lot 1 -> shelf {shelf}"
     scan_live.act(bench, seen(DIGIKEY_REEL))
     scan_live.act(bench, seen(label.code("part_lot", 1), label.code("part", 1),
                               label.code("location", other)))
-    assert (lot_row(bench, 1)["location_id"], lot_row(bench, 2)["location_id"]) == (other, None)
+    assert (client.get("/lots/1").json()["location_id"],
+            client.get("/lots/2").json()["location_id"]) == (other, None)
 
 
-def test_refusals_change_nothing(bench, shelf):
+def test_refusals_change_nothing(bench, shelf, client):
     assert "Several labels" in scan_live.act(bench, seen(DIGIKEY_REEL, MOUSER))
     assert "Nothing to do" in scan_live.act(bench, seen("hello"))
     scan_live.act(bench, seen(DIGIKEY_REEL))
     assert scan_live.act(bench, seen("S_000000000999")).startswith("Not done")
-    assert lot_row(bench, 1)["location_id"] is None
+    assert client.get("/lots/1").json()["location_id"] is None
+
+
+def test_e_enriches_the_part_in_view(bench, client, monkeypatch):
+    part = client.post("/parts", json={"name": "X", "mpn": "CL05A474KA5NNNC"}).json()
+    offer = Offer(vendor="mouser", vendor_pn="187-CL05A474KA5NNNC", mpn="CL05A474KA5NNNC",
+                  manufacturer="Samsung Electro-Mechanics", description="CAP CER 4.7UF",
+                  url=None, raw={})
+    monkeypatch.setattr(vendor, "search", lambda query, limit=10: [offer])
+    message = scan_live.enrich_view(bench, seen(label.code("part", part["id"])))
+    assert "enriched: " in message and "187-CL05A474KA5NNNC" in message
+    assert client.get(f"/parts/{part['id']}").json()["description"] == "CAP CER 4.7UF"
+    assert "Show one" in scan_live.enrich_view(bench, [])
+    assert "doesn't exist yet" in scan_live.enrich_view(bench, seen(DIGIKEY_REEL))
 
 
 def test_panel_says_what_r_would_do(bench, shelf):
-    [vendor] = seen(DIGIKEY_REEL)
-    assert bench.describe(vendor) == [("  r -> new part: 5000 x reel", scan_live.GREEN)]
+    [vendor_scan] = seen(DIGIKEY_REEL)
+    assert bench.describe(vendor_scan) == [("  r -> new part: 5000 x reel", scan_live.GREEN)]
     scan_live.act(bench, seen(DIGIKEY_REEL, label.code("location", shelf)))
-    assert "ALREADY RECEIVED as lot [1]" in bench.describe(vendor)[1][0]
+    assert "ALREADY RECEIVED as lot [1]" in bench.describe(vendor_scan)[1][0]
     [lot, place, missing] = seen(label.code("part_lot", 1), label.code("location", shelf), "S9")
     assert bench.describe(lot) == [("  RC0805FR-07715RL, 5000 @ B0", scan_live.BLUE)]
     assert bench.describe(place) == [("  B0", scan_live.BLUE)]
@@ -75,7 +88,7 @@ def test_panel_says_what_r_would_do(bench, shelf):
 
 def test_p_prints_what_is_in_view_else_the_current_lot(bench, shelf, monkeypatch):
     printed = []
-    monkeypatch.setattr(label, "print_image", printed.append)
+    monkeypatch.setattr(label, "print_image", printed.append)  # the server runs in-process
     assert scan_live.print_label(bench, []).startswith("Nothing to print")
     assert "printed" not in scan_live.act(bench, seen(DIGIKEY_REEL))  # receiving never prints
     assert printed == []
