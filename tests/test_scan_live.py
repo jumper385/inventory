@@ -38,7 +38,7 @@ def test_r_receives_and_shelves_in_one_press(bench, shelf):
 
 def test_repeat_label_needs_capital_r(bench):
     scan_live.act(bench, seen(DIGIKEY_REEL))
-    assert "Press R" in scan_live.act(bench, seen(DIGIKEY_REEL))
+    assert "Press a" in scan_live.act(bench, seen(DIGIKEY_REEL))
     assert scan_live.act(bench, seen(DIGIKEY_REEL), again=True).startswith("received lot 2")
 
 
@@ -84,8 +84,8 @@ def test_p_prints_what_is_in_view_else_the_current_lot(bench, shelf, monkeypatch
     assert scan_live.print_label(bench, seen(part, lot, place)) == f"printed {lot}"
     assert scan_live.print_label(bench, seen(place)) == f"printed {place}"
     assert scan_live.print_label(bench, seen(part)) == f"printed {part}"
-    assert [sorted(c.code.payload for c in scanner.scan(np.array(i))) for i in printed] == [
-        [lot, part], [lot, part], [place], [part]]
+    assert [{c.code.payload for c in scanner.scan(np.array(i))} for i in printed] == [
+        {lot, part}, {lot, part}, {place}, {part}]
     assert scan_live.print_label(bench, seen("L_00000000000999")).startswith("Not printed")
 
 

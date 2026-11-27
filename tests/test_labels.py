@@ -12,7 +12,8 @@ def lot(db_conn):
 
 
 def decoded(image) -> list[str]:
-    return sorted(found.code.payload for found in scanner.scan(np.array(image)))
+    """Distinct codes on a label (its own code is there twice: Code 128 and DataMatrix)."""
+    return sorted({found.code.payload for found in scanner.scan(np.array(image))})
 
 
 def test_codes_use_the_partdb_form_and_read_back(db_conn):
@@ -28,13 +29,28 @@ def test_lot_label_has_text_and_both_barcodes(db_conn, lot):
     image = label.label_image(db_conn, "part_lot", lot)
     assert image.width == label.WIDTH
     assert decoded(image) == sorted(codes)
+    found = {(f.code.format, f.code.payload) for f in scanner.scan(np.array(image))}
+    assert ("Data Matrix", codes[0]) in found and ("Data Matrix", codes[1]) not in found
+
+
+@pytest.mark.parametrize("smallest", [False, True])
+def test_datamatrix_never_makes_the_label_taller(db_conn, lot, smallest):
+    """The DataMatrix takes the height the text and barcodes need, not more, down to the
+    smallest label: one title line and one barcode."""
+    title, desc, codes = ("x", "", ["S_000000000001"]) if smallest else label.content(
+        db_conn, "part_lot", lot)
+    span = label._modules(codes[0], label.zxingcpp.BarcodeFormat.DataMatrix,
+                          force_square=True).shape[0] + 2
+    width = label.WIDTH - 2 * label.MARGIN - span * label.MATRIX_MAX_MODULE
+    text_height = label._text_and_bars(title, desc, codes, width).height + 2 * label.MARGIN
+    assert label.render(title, desc, codes).height == text_height
 
 
 def test_location_label_and_long_text(db_conn):
     shelf = location.create_path(db_conn, "location", "ARCHIVE_L0_B1")
     assert decoded(label.label_image(db_conn, "location", shelf)) == [label.code("location", shelf)]
     font = label._font(label.TITLE_SIZE)
-    lines = label._wrap("word " * 200 + "X" * 300, font, label.TITLE_LINES)
+    lines = label._wrap("word " * 200 + "X" * 300, font, label.TITLE_LINES, 500)
     assert len(lines) == label.TITLE_LINES and lines[-1].endswith("...")
 
 

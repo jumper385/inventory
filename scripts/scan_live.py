@@ -11,7 +11,7 @@ orange = code found but nothing recognised it. The panel shows what `r` would do
 Keys:
     r      receive the vendor label in view (and shelve it if a shelf label is in view too);
            with a lot label + shelf label in view, move that lot to the shelf
-    R      receive a label that was already received (a second reel with the same label)
+    a / R  receive a label that was already received (a second reel with the same label)
     p      print the label of what's in view: a lot, shelf or part label, or a vendor label that was
            already received (prints its lot); with nothing in view, the current lot
     space  pause    s  save the raw frame + payloads to captures/    q  quit
@@ -172,7 +172,7 @@ class Bench:
     """Intake state: the database, and the lot that a shelf scan would put away."""
     conn: sqlite3.Connection
     lot_id: int | None = None
-    message: str = "r receive / shelve   R receive again   p print label"
+    message: str = "r receive / shelve   a receive again   p print label"
     notes: dict[str, Lines] = field(default_factory=dict)   # payload -> panel lines
 
     def describe(self, found: scanner.Scan) -> Lines:
@@ -191,7 +191,7 @@ def record_lines(conn: sqlite3.Connection, found: scanner.Scan) -> Lines:
         target = "new part" if plan.part_id is None else f"part {plan.part_id} by {plan.match}"
         lines = [(f"  r -> {target}: {plan.quantity} x {plan.lot_type}", GREEN)]
         if plan.duplicate_lot_ids:
-            lines.append((f"  ALREADY RECEIVED as lot {plan.duplicate_lot_ids} (R = again)", ORANGE))
+            lines.append((f"  ALREADY RECEIVED as lot {plan.duplicate_lot_ids} (a = again)", ORANGE))
         if plan.other_part_ids:
             lines.append((f"  same MPN also on part {plan.other_part_ids}", ORANGE))
         return lines
@@ -212,8 +212,9 @@ def record_lines(conn: sqlite3.Connection, found: scanner.Scan) -> Lines:
 def act(bench: Bench, scans: list[scanner.Scan], again: bool = False) -> str:
     """The r key: receive the vendor label in view, and/or shelve the current lot."""
     vendor = [found for found in scans if found.part]
-    lots = [f.label.id for f in scans if f.label and f.label.table == "part_lot"]
-    shelves = [f.label.id for f in scans if f.label and f.label.table == "location"]
+    # Sets: our labels carry their own code twice (Code 128 and DataMatrix).
+    lots = sorted({f.label.id for f in scans if f.label and f.label.table == "part_lot"})
+    shelves = sorted({f.label.id for f in scans if f.label and f.label.table == "location"})
     if len(vendor) + len(lots) > 1 or len(shelves) > 1:
         return "Several labels in view: show one item, and at most one shelf"
     done = []
@@ -231,7 +232,7 @@ def act(bench: Bench, scans: list[scanner.Scan], again: bool = False) -> str:
         bench.conn.commit()
     except (intake.DuplicateScan, ValueError, LookupError, sqlite3.Error) as error:
         bench.conn.rollback()
-        return f"Not done: {error}" + (". Press R to receive it again"
+        return f"Not done: {error}" + (". Same reel? Leave it. A second reel? Press a"
                                          if isinstance(error, intake.DuplicateScan) else "")
     finally:
         bench.notes.clear()
@@ -321,12 +322,14 @@ def run(source: Iterator[np.ndarray], captures: Path, bench: Bench) -> None:
             paused = not paused
         if key == ord("s"):
             save(captures, frame, scans)
-        if key in (ord("r"), ord("R")):
-            bench.message = act(bench, scans, again=key == ord("R"))
+        if key in (ord("r"), ord("a"), ord("R")):
+            bench.message = act(bench, scans, again=key != ord("r"))
             print(bench.message)
-        if key == ord("p"):
+        elif key == ord("p"):
             bench.message = print_label(bench, scans)
             print(bench.message)
+        elif key not in (255, ord(" "), ord("s")):
+            print(f"key {key} ({chr(key)!r}) is not bound")  # to see what the window receives
 
 
 if __name__ == "__main__":

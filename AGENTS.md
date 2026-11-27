@@ -20,7 +20,7 @@ scan a label, and the server tells you what it is, where it lives, and where it 
   It returns 200 only for an initialized, supported schema, otherwise 503; checking health does not initialize tables.
 - Interactive API documentation is available at `/docs`.
 - Live scanner and intake bench: `python scripts/scan_live.py [camera index | image | video | URL]`.
-  r receives the vendor label in view (and shelves it when a shelf label is in view), R receives a repeat label,
+  r receives the vendor label in view (and shelves it when a shelf label is in view), a (or R) receives a repeat label,
   p prints the label of what's in view: a lot / shelf / part label, or a received vendor label's
   lot (else the current lot), s saves the frame + payloads to the git-ignored `captures/`, q quits.
   Writes to `INVENTORY_DB` unless `--db` is given. Needs the GUI `opencv-python`.
@@ -117,7 +117,9 @@ feed into a `part` entry plus one `vendor_part` per vendor. API keys come from e
 
 ### core/label.py
 Generates labels for the Brother QL-700 (62 mm tape, 696 dots) with Pillow, zxing-cpp (Code 128 bars) and
-`brother_ql`. Every label shows a name and an optional description, then one barcode per code with its text.
+`brother_ql`. Every label shows a name and an optional description, then one Code 128 per code with its text,
+and on the right a square DataMatrix of the label's own code, sized to the height the text and barcodes already
+need (3-8 dots per module) so it doesn't make labels taller. Scans see the own code twice; dedupe by label.
 - `part_lot` label: two barcodes, the `part_lot` ID and the `part` ID. Used to find, move and query the lot.
 - `location` label: the `location` ID. When a user creates or moves a `part_lot`, they scan the location barcode
   to say "it's going in here".

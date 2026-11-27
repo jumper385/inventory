@@ -1,8 +1,9 @@
-"""Label barcodes (Code 128) and label images for the Brother QL-700 (62 mm tape).
+"""Label codes and label images for the Brother QL-700 (62 mm tape).
 
 A code is a kind prefix and an ID. New labels print in the Part-DB-era form
 `L_00000000000012` so every label in the store looks the same; `read_label` also accepts
-the short `L12`. Lot labels carry the lot's code and its part's code.
+the short `L12`. Labels show text and one Code 128 per code on the left (lot labels carry the
+lot's code and its part's code), and the label's own code as a square DataMatrix on the right.
 """
 
 import os
@@ -24,6 +25,7 @@ WIDTH, MARGIN = 696, 6                    # printable dots across 62 mm tape
 TITLE_SIZE, DESC_SIZE, CODE_SIZE = 24, 14, 14
 TITLE_LINES, DESC_LINES = 3, 5
 BAR_HEIGHT, BAR_MAX_MODULE, QUIET = 24, 2, 10
+MATRIX_MIN_MODULE, MATRIX_MAX_MODULE = 3, 8   # DataMatrix module size in dots
 
 
 @dataclass(frozen=True)
@@ -58,9 +60,9 @@ def _font(size: int) -> ImageFont.FreeTypeFont:
     return ImageFont.load_default(size=size)
 
 
-def _wrap(text: str, font: ImageFont.FreeTypeFont, max_lines: int) -> list[str]:
-    """Wrap by pixel width; overlong words are cut, and cut-off text ends in '...'."""
-    width, lines, line = WIDTH - 2 * MARGIN, [], ""
+def _wrap(text: str, font: ImageFont.FreeTypeFont, max_lines: int, width: int) -> list[str]:
+    """Wrap to a pixel width; overlong words are cut, and cut-off text ends in '...'."""
+    lines, line = [], ""
     for word in text.split():
         while font.getlength(word) > width:
             cut = len(word)
@@ -81,36 +83,55 @@ def _wrap(text: str, font: ImageFont.FreeTypeFont, max_lines: int) -> list[str]:
     return lines
 
 
-def _barcode(text: str) -> Image.Image:
-    """Code 128 bars at the widest whole-dot module that fits, with quiet zones."""
-    symbol = zxingcpp.create_barcode(text, zxingcpp.BarcodeFormat.Code128)
-    modules = np.array(zxingcpp.write_barcode_to_image(symbol, add_quiet_zones=False))[0]
-    module = max(1, min((WIDTH - 2 * MARGIN) // (len(modules) + 2 * QUIET), BAR_MAX_MODULE))
+def _modules(text: str, symbology: zxingcpp.BarcodeFormat, **options) -> np.ndarray:
+    """One array element per module (0 = dark), without quiet zones."""
+    symbol = zxingcpp.create_barcode(text, symbology, **options)
+    return np.array(zxingcpp.write_barcode_to_image(symbol, add_quiet_zones=False))
+
+
+def _barcode(text: str, width: int) -> Image.Image:
+    """Code 128 bars at the widest whole-dot module that fits the width, with quiet zones."""
+    modules = _modules(text, zxingcpp.BarcodeFormat.Code128)[0]
+    module = max(1, min(width // (len(modules) + 2 * QUIET), BAR_MAX_MODULE))
     row = np.pad(np.repeat(modules, module), QUIET * module, constant_values=255)
     return Image.fromarray(np.tile(row, (BAR_HEIGHT, 1)).astype(np.uint8))
 
 
-def render(title: str, desc: str, codes: list[str]) -> Image.Image:
+def _text_and_bars(title: str, desc: str, codes: list[str], width: int) -> Image.Image:
     """Title, description, then each code as a barcode with its text underneath."""
     title_font, desc_font, code_font = _font(TITLE_SIZE), _font(DESC_SIZE), _font(CODE_SIZE)
     blocks = [(line, title_font, int(TITLE_SIZE * 1.2)) for line in
-              _wrap(title, title_font, TITLE_LINES)]
+              _wrap(title, title_font, TITLE_LINES, width)]
     blocks += [(line, desc_font, int(DESC_SIZE * 1.25)) for line in
-               _wrap(desc, desc_font, DESC_LINES)]
-    bars = [_barcode(text) for text in codes]
+               _wrap(desc, desc_font, DESC_LINES, width)]
+    bars = [_barcode(text, width) for text in codes]
     gap, code_height = 12, int(CODE_SIZE * 1.2) + 4
-    height = (2 * MARGIN + sum(h for *_, h in blocks) + gap
-              + sum(bar.height + code_height for bar in bars))
-    image = Image.new("L", (WIDTH, height), 255)
-    draw, y = ImageDraw.Draw(image), MARGIN
+    height = sum(h for *_, h in blocks) + gap + sum(bar.height + code_height for bar in bars)
+    image = Image.new("L", (width, height), 255)
+    draw, y = ImageDraw.Draw(image), 0
     for line, font, line_height in blocks:
-        draw.text((MARGIN, y), line, fill=0, font=font)
+        draw.text((0, y), line, fill=0, font=font)
         y += line_height
     y += gap
     for text, bar in zip(codes, bars):
-        image.paste(bar, ((WIDTH - bar.width) // 2, y))
-        draw.text((WIDTH // 2, y + bar.height + 2), text, fill=0, font=code_font, anchor="mt")
+        image.paste(bar, ((width - bar.width) // 2, y))
+        draw.text((width // 2, y + bar.height + 2), text, fill=0, font=code_font, anchor="mt")
         y += bar.height + code_height
+    return image
+
+
+def render(title: str, desc: str, codes: list[str]) -> Image.Image:
+    """Text and barcodes on the left; the label's own code as a DataMatrix on the right,
+    as large as the left side's height allows, so it rarely makes the label taller."""
+    modules = _modules(codes[0], zxingcpp.BarcodeFormat.DataMatrix, force_square=True)
+    span = modules.shape[0] + 2                       # the symbol plus a one-module quiet zone
+    left = _text_and_bars(title, desc, codes, WIDTH - 2 * MARGIN - span * MATRIX_MAX_MODULE)
+    module = max(MATRIX_MIN_MODULE, min((left.height + 2 * MARGIN) // span, MATRIX_MAX_MODULE))
+    matrix = Image.fromarray(np.kron(modules, np.ones((module, module))).astype(np.uint8))
+    height = max(left.height + 2 * MARGIN, span * module)
+    image = Image.new("L", (WIDTH, height), 255)
+    image.paste(left, (MARGIN, MARGIN))
+    image.paste(matrix, (WIDTH - module - matrix.width, (height - matrix.height) // 2))
     return image
 
 
