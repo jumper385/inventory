@@ -36,7 +36,7 @@ def main() -> None:
         offset += len(batch)
     count = 0
     for part in parts:
-        if not part["mpn"]:
+        if not part["mpn"] or part["no_enrich"]:
             continue
         count += 1
         note = http.post(f"/vendors/enrich/{part['id']}",

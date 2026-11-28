@@ -44,6 +44,9 @@ def part(
 
 
 def parse(payload: str) -> ScannedPart | None:
-    """Fallback for any ECIA label no vendor parser claimed."""
+    """Fallback for any ECIA label no vendor parser claimed. A payload without a part
+    number (1P or P) — our own location labels, say — is not a part record."""
     found = fields(payload)
-    return None if found is None else part(found, "other", payload)
+    if found is None or not (found.get("1P") or found.get("P")):
+        return None
+    return part(found, "other", payload)

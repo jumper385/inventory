@@ -3,7 +3,10 @@
 A code is a kind prefix and an ID. New labels print in the Part-DB-era form
 `L_00000000000012` so every label in the store looks the same; `read_label` also accepts
 the short `L12`. Labels show text and one Code 128 per code on the left (lot labels carry the
-lot's code and its part's code), and the label's own code as a square DataMatrix on the right.
+lot's code and its part's code), and a square DataMatrix on the right holding an ECIA
+(ISO/IEC 15434 format 06) payload: the standard DIs (1P MPN, 1V manufacturer, Q quantity,
+K order reference) so any ECIA reader makes sense of the label, plus the custom DI CODE_DI
+carrying the label's own code so a scan still resolves back into this system.
 """
 
 import os
@@ -20,6 +23,7 @@ from core import records
 TABLES = {"L": "part_lot", "P": "part", "S": "location", "B": "build_session"}
 DIGITS = {"L": 14, "P": 14, "S": 12, "B": 12}
 _LABEL = re.compile(r"([LPSB])_?0*([1-9]\d*)")
+CODE_DI = "21Z"   # custom ECIA DI carrying the label's own code (11Z-20Z are Digi-Key's)
 
 WIDTH, MARGIN = 696, 6                    # printable dots across 62 mm tape
 TITLE_SIZE, DESC_SIZE, CODE_SIZE = 24, 14, 14
@@ -34,9 +38,18 @@ class Label:
     id: int
 
 
-def read_label(text: str) -> Label | None:
+def _match(text: str) -> Label | None:
     match = _LABEL.fullmatch(text.strip().upper())
     return Label(TABLES[match[1]], int(match[2])) if match else None
+
+
+def read_label(text: str) -> Label | None:
+    """Our code as plain text, or in the CODE_DI field of an ECIA payload."""
+    if (found := _match(text)) is not None:
+        return found
+    from core.scanner import ecia  # lazy: core.scanner imports this module
+    fields = ecia.fields(text)
+    return _match(fields[CODE_DI]) if fields and CODE_DI in fields else None
 
 
 def code(table: str, record_id: int) -> str:
@@ -54,6 +67,22 @@ def content(conn: sqlite3.Connection, table: str, record_id: int) -> tuple[str, 
                                     if table == "part_lot" else None]))
     codes = [code(table, record_id)] + ([code("part", part["id"])] if table == "part_lot" else [])
     return part["name"], desc, codes
+
+
+def payload(conn: sqlite3.Connection, table: str, record_id: int) -> str:
+    """The label's DataMatrix content: an ECIA format 06 payload, so any ECIA reader gets
+    the part number, quantity etc.; the custom CODE_DI field carries the label's own code."""
+    from core.scanner import ecia  # lazy: core.scanner imports this module
+    row = records.get(conn, table, record_id)
+    fields: list[tuple[str, str]] = []
+    if table != "location":
+        part = row if table == "part" else records.get(conn, "part", row["part_id"])
+        fields = [("1P", part["mpn"] or part["name"]), ("1V", part["manufacturer"] or "")]
+        if table == "part_lot":
+            fields += [("Q", str(row["quantity"])), ("K", row["order_ref"] or "")]
+    fields.append((CODE_DI, code(table, record_id)))
+    body = ecia.GS.join(f"{di}{value}" for di, value in fields if value)
+    return f"[)>{ecia.RS}06{ecia.GS}{body}{ecia.RS}{ecia.EOT}"
 
 
 def _font(size: int) -> ImageFont.FreeTypeFont:
@@ -120,10 +149,11 @@ def _text_and_bars(title: str, desc: str, codes: list[str], width: int) -> Image
     return image
 
 
-def render(title: str, desc: str, codes: list[str]) -> Image.Image:
-    """Text and barcodes on the left; the label's own code as a DataMatrix on the right,
-    as large as the left side's height allows, so it rarely makes the label taller."""
-    modules = _modules(codes[0], zxingcpp.BarcodeFormat.DataMatrix, force_square=True)
+def render(title: str, desc: str, codes: list[str], matrix: str | None = None) -> Image.Image:
+    """Text and barcodes on the left; `matrix` (the label's own code by default) as a
+    DataMatrix on the right, as large as the left side's height allows, so it rarely
+    makes the label taller."""
+    modules = _modules(matrix or codes[0], zxingcpp.BarcodeFormat.DataMatrix, force_square=True)
     span = modules.shape[0] + 2                       # the symbol plus a one-module quiet zone
     left = _text_and_bars(title, desc, codes, WIDTH - 2 * MARGIN - span * MATRIX_MAX_MODULE)
     module = max(MATRIX_MIN_MODULE, min((left.height + 2 * MARGIN) // span, MATRIX_MAX_MODULE))
@@ -136,7 +166,7 @@ def render(title: str, desc: str, codes: list[str]) -> Image.Image:
 
 
 def label_image(conn: sqlite3.Connection, table: str, record_id: int) -> Image.Image:
-    return render(*content(conn, table, record_id))
+    return render(*content(conn, table, record_id), payload(conn, table, record_id))
 
 
 def print_image(image: Image.Image) -> None:

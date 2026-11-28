@@ -14,8 +14,9 @@ scan a label, and the server tells you what it is, where it lives, and where it 
 - The SQLite file path is set in `core/db.py`. Tests must use a temporary/in-memory DB, never the real file.
 - Set `INVENTORY_DB` in the environment or `.env` to override the default `inventory.sqlite3`.
   The parent directory must already exist. Imports do not initialize or open the database.
-- Initialization uses schema version 2 (`PRAGMA user_version`; v2 added `part_lot.raw_scan`). Unsupported or incompatible databases fail
-  explicitly; they are never reset or silently migrated. Back up existing data before a future migration.
+- Initialization uses schema version 3 (`PRAGMA user_version`; v2 added `part_lot.raw_scan`, v3 added `part.no_enrich`).
+  v2 databases migrate in place (`ALTER TABLE`); other unsupported or incompatible databases fail
+  explicitly — they are never reset or silently migrated. Back up existing data before a future migration.
 - `GET /health` returns `status` and `database` (`initialized`, `schema_version`, `missing_tables`).
   It returns 200 only for an initialized, supported schema, otherwise 503; checking health does not initialize tables.
 - Interactive API documentation is available at `/docs`.
@@ -70,6 +71,17 @@ root/
 |  |  |- <vendor>.py one module per vendor (digikey.py, mouser.py, ...)
 |  |- label.py       label generation for the Brother QL-700
 |- flows/            user flows = API endpoints; thin, call into core/
+|- frontend/         throwaway vanilla-JS SPA (hash-routed, no build step) mounted at / in app.py —
+|                    a test scaffold for the flows; SvelteKit will replace it. The header omnibox
+|                    takes pasted scans (/scan/text) and label photos (/scan/image, the camera button);
+|                    the live view (#/live) snapshots the camera to /scan/image twice a second, so
+|                    decoding stays server-side — getUserMedia needs localhost or https.
+|                    Views: parts (search also matches locations/categories, vendor search-and-select
+|                    prefill, edit, enrich, lots with qty/location), categories + locations (path creation,
+|                    per-node manage: rename, re-parent, delete, slot editing, print), intake, stocktake.
+|                    Tree fields are typed combo inputs with as-you-type suggestions; unknown paths get a
+|                    "+ create" entry (created via the /path endpoints on use). A scanned vendor label previews intake first: known part -> its page,
+|                    new part -> intake with the plan ready. Scanning never writes; the user confirms.
 |- scripts/          developer tools: scan_live.py (live scanner bench), import_partdb.py (one-off import),
 |                    enrich_parts.py (vendor-API backfill); the bench and backfill are HTTP clients of the API
 |- tests/            bring-up and regression tests; one test file per flow at minimum
@@ -109,7 +121,8 @@ root/
 ### core/scanner/
 Turns photos of part labels into one structured, ingestible record (a dataclass), regardless of vendor.
 - Implemented: DataMatrix / QR / Code 128 detection with bounding boxes and payloads (`decode`), Digi-Key, Mouser
-  and LCSC parsers, and a generic ECIA fallback (`vendor = "other"`). Still to add: Avnet, manufacturer reel labels
+  and LCSC parsers, and a generic ECIA fallback (`vendor = "other"`, requires a part-number DI `1P` or `P`,
+  so our own location labels don't parse as parts). Still to add: Avnet, manufacturer reel labels
   (e.g. TI). `scan` also resolves our own labels (`Scan.label`, see core/label.py).
 - Decoding uses zxing-cpp's `Plain` text mode so ECIA separators (RS `\x1e`, GS `\x1d`, EOT `\x04`) survive;
   `ecia.fields` also accepts the Unicode control pictures (`␞ ␝ ␄`) that other readers emit.
@@ -128,8 +141,10 @@ New-part search. Vendors such as Digi-Key and Mouser have APIs that can be queri
   (`vendor`, `vendor_pn`, `mpn`, `manufacturer`, `description`, `url`, `raw`). `raw` keeps the vendor's
   own product JSON verbatim so the metadata can be audited against the source later.
 - `vendor.enrich_part(conn, part_id, vendor_name=None)` fills a part's missing description /
-  manufacturer and adds a `vendor_part` per vendor whose catalogue has the exact MPN. It returns a
-  note, and API problems come back as the note text instead of raising — enriching must never undo
+  manufacturer (existing values are never overwritten) and adds a `vendor_part` per vendor whose
+  catalogue has the exact MPN. Parts flagged `no_enrich` (generic parts) are skipped before any API
+  call, and `scripts/enrich_parts.py` doesn't even POST them. Enrich returns a note, and API
+  problems come back as the note text instead of raising — enriching must never undo
   the write that triggered it.
 - `Offer.part_row()` / `Offer.vendor_part_row(part_id)` produce the kwargs for
   `stock.create_part` / `stock.create_vendor_part`, so a picked result fills the row entries directly.
@@ -144,8 +159,12 @@ New-part search. Vendors such as Digi-Key and Mouser have APIs that can be queri
 ### core/label.py
 Generates labels for the Brother QL-700 (62 mm tape, 696 dots) with Pillow, zxing-cpp (Code 128 bars) and
 `brother_ql`. Every label shows a name and an optional description, then one Code 128 per code with its text,
-and on the right a square DataMatrix of the label's own code, sized to the height the text and barcodes already
-need (3-8 dots per module) so it doesn't make labels taller. Scans see the own code twice; dedupe by label.
+and on the right a square DataMatrix holding an ECIA (ISO/IEC 15434 format 06) payload: the standard DIs
+`1P` (MPN, else the part name), `1V`, `Q`, `K` where they apply, plus the custom DI `21Z` carrying the label's
+own code (`11Z`-`20Z` are Digi-Key's internals). Any ECIA reader makes sense of the label outside this system;
+`read_label` resolves the `21Z` value back to the record. The DataMatrix is sized to the height the text and
+barcodes already need (3-8 dots per module) so it doesn't make labels taller. Our own labels scan as both a
+resolved label and a generic ECIA part; consumers prefer the label (the bench does).
 - `part_lot` label: two barcodes, the `part_lot` ID and the `part` ID. Used to find, move and query the lot.
 - `location` label: the `location` ID. When a user creates or moves a `part_lot`, they scan the location barcode
   to say "it's going in here".
@@ -164,7 +183,7 @@ append-only movements have `created_at`. Tree roots are unique by name as well a
 |---|---|---|
 | `category` | `name`, `parent_id → category` | `UNIQUE(parent_id, name)` |
 | `location` | `name`, `parent_id → location`, `slot_kind`, `tape_width_mm?`, `pnp_slot?`, `accepts_cut_tape`, `max_lots?` | `UNIQUE(parent_id, name)`; `slot_kind`: `standard \| reel \| pnp_feeder` |
-| `part` | `name`, `mpn?`, `manufacturer?`, `description?`, `category_id → category` | `UNIQUE(manufacturer, mpn)` |
+| `part` | `name`, `mpn?`, `manufacturer?`, `description?`, `category_id → category`, `no_enrich` | `UNIQUE(manufacturer, mpn)`; `no_enrich` (default 0) excludes generic parts from vendor enrichment |
 | `vendor_part` | `part_id → part`, `vendor`, `vendor_pn`, `url?` | `UNIQUE(vendor, vendor_pn)` |
 | `part_lot` | `part_id → part`, `vendor_part_id? → vendor_part`, `location_id? → location`, `quantity`, `status`, `lot_type`, `tape_width_mm?`, `order_ref?`, `raw_scan?` | `quantity` must equal the sum of its movements; `raw_scan` is the vendor label text, byte for byte |
 | `stock_movement` | `part_lot_id → part_lot`, `reason`, `qty_delta`, `from_location_id?`, `to_location_id?`, `from_status?`, `to_status?`, `build_session_id?`, `note?` | append-only; `reason`: `intake \| move \| consume \| adjust \| status` |
@@ -220,7 +239,10 @@ Endpoints are thin: parse input, call `core/`, return output. Business logic liv
 - Writes: `part`, `vendor_part`, `part_lot`, `stock_movement`; optionally `category` for a new part's path.
 - API: `GET/POST /parts`, `/vendor-parts`, `/lots`; `GET/PATCH/DELETE /parts/{id}`,
   `/vendor-parts/{id}`, `/lots/{id}`; `GET /lots/{id}/movements`.
-  Lists use the same pagination as trees. Part creation accepts either `category` (path) or `category_id`.
+  Lists use the same pagination as trees. `GET /parts?q=` matches name, MPN, manufacturer or description
+  (case-insensitive substring); `GET /parts?category_id=` covers the category's whole subtree and combines
+  with `q`; `GET /lots` filters by `part_id`, `location_id` and/or `status`, and `unlocated=true` lists
+  lots never shelved (the putaway queue) — enough for "what's in this box" and a stocktake list. Part creation accepts either `category` (path) or `category_id`.
   PATCH distinguishes omitted fields from explicit `null` for clearing optional values.
   Lot PATCH accepts `reason` (`adjust` by default) and optional `note`. Quantity changes use `adjust` or `consume`;
   `consume` must reduce quantity. `move` cannot change quantity/status; `status` cannot change quantity/location.

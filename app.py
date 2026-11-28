@@ -1,9 +1,11 @@
 import sqlite3
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, closing
+from pathlib import Path
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from core import db, records
 from flows import categories, health, intake, labels, locations, scan, stock, vendors
@@ -22,6 +24,18 @@ for router in (health.router, categories.router, locations.router,
                stock.parts, stock.vendors, stock.lots, scan.router, intake.router,
                labels.router, vendors.router):
     app.include_router(router)
+
+# The throwaway test SPA, served last so the API routes and /docs win. SvelteKit later.
+app.mount("/", StaticFiles(directory=Path(__file__).parent / "frontend", html=True))
+
+
+@app.middleware("http")
+async def frontend_no_cache(request: Request, call_next):
+    """The scaffold is edited often; without this, tabs keep running stale JS."""
+    response = await call_next(request)
+    if request.url.path in ("/", "/index.html", "/app.js", "/style.css"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
 
 
 @app.exception_handler(records.NotFoundError)

@@ -12,7 +12,7 @@ FIELDS: dict[Table, set[str]] = {
         "name", "parent_id", "slot_kind", "tape_width_mm", "pnp_slot",
         "accepts_cut_tape", "max_lots",
     },
-    "part": {"name", "mpn", "manufacturer", "description", "category_id"},
+    "part": {"name", "mpn", "manufacturer", "description", "category_id", "no_enrich"},
     "vendor_part": {"part_id", "vendor", "vendor_pn", "url"},
     "part_lot": {
         "part_id", "vendor_part_id", "location_id", "quantity", "status",

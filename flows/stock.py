@@ -1,12 +1,40 @@
 from core import records, stock
-from flows.crud import DB, read_router
+from core.db import LotStatus
+from flows.crud import DB, Limit, Offset, read_router
 from flows.models import (
     LotCreate, LotUpdate, PartCreate, PartUpdate, VendorPartCreate, VendorPartUpdate,
 )
 
-parts = read_router("/parts", "part")
+parts = read_router("/parts", "part", with_list=False)
 vendors = read_router("/vendor-parts", "vendor_part")
-lots = read_router("/lots", "part_lot")
+lots = read_router("/lots", "part_lot", with_list=False)
+
+
+@parts.get("")
+def list_parts(conn: DB, q: str | None = None, category_id: int | None = None,
+               limit: Limit = 100, offset: Offset = 0):
+    if q:
+        rows = stock.find_parts(conn, q, category_id=category_id, limit=limit, offset=offset)
+    elif category_id is not None:
+        rows = stock.parts_in_category(conn, category_id, limit=limit, offset=offset)
+    else:
+        rows = records.list_records(conn, "part", limit=limit, offset=offset)
+    return [dict(row) for row in rows]
+
+
+@lots.get("")
+def list_lots(conn: DB, part_id: int | None = None, location_id: int | None = None,
+              status: LotStatus | None = None, unlocated: bool = False,
+              limit: Limit = 100, offset: Offset = 0):
+    if unlocated and location_id is not None:
+        raise ValueError("unlocated and location_id exclude each other")
+    filters = {key: value for key, value in
+               {"part_id": part_id, "location_id": location_id, "status": status}.items()
+               if value is not None}
+    if unlocated:
+        filters["location_id"] = None
+    return [dict(row) for row in
+            records.list_records(conn, "part_lot", limit=limit, offset=offset, **filters)]
 
 
 @parts.post("", status_code=201)

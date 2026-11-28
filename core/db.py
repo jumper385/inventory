@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 DB_PATH = os.getenv("INVENTORY_DB", "inventory.sqlite3")
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class LotStatus(StrEnum):
@@ -68,6 +68,12 @@ _MOVEMENT_VALUES = _enum_values(MovementReason)
 _BUILD_KIND_VALUES = _enum_values(BuildKind)
 _BUILD_STATE_VALUES = _enum_values(BuildState)
 _TIMESTAMP = "strftime('%Y-%m-%dT%H:%M:%fZ', 'now')"
+# v3: parts the vendor APIs must not touch (generic parts). One definition, shared by the
+# CREATE TABLE and the v2 -> v3 migration so both store byte-identical SQL.
+_NO_ENRICH_COLUMN = (
+    "no_enrich INTEGER NOT NULL DEFAULT 0 "
+    "CHECK (typeof(no_enrich) = 'integer' AND no_enrich IN (0, 1))"
+)
 
 _SCHEMA = (
     (
@@ -128,6 +134,7 @@ _SCHEMA = (
                 ON DELETE RESTRICT ON UPDATE RESTRICT,
             created_at TEXT NOT NULL DEFAULT ({_TIMESTAMP}),
             updated_at TEXT NOT NULL DEFAULT ({_TIMESTAMP}),
+            {_NO_ENRICH_COLUMN},
             UNIQUE (manufacturer, mpn)
         )
         """,
@@ -437,6 +444,10 @@ def init_db(conn: sqlite3.Connection) -> None:
         if version > SCHEMA_VERSION:
             raise ValueError(f"database schema version {version} is newer than supported")
         if version == SCHEMA_VERSION:
+            _validate_schema(conn)
+        elif version == 2:
+            conn.execute(f"ALTER TABLE part ADD COLUMN {_NO_ENRICH_COLUMN}")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             _validate_schema(conn)
         elif version == 0:
             existing = _existing_tables(conn)

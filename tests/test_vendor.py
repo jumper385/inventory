@@ -134,6 +134,14 @@ def test_enrich_part_reports_api_failure_and_no_match(db_conn, monkeypatch):
     assert db_conn.execute("SELECT count(*) FROM vendor_part").fetchone()[0] == 0
 
 
+def test_enrich_part_skips_no_enrich_parts(db_conn, monkeypatch):
+    part = stock.create_part(db_conn, "10k 0603 1%", mpn="OPA277UA", no_enrich=True)
+    monkeypatch.setattr(vendor, "search",
+                        lambda *a: (_ for _ in ()).throw(AssertionError("searched")))
+    assert vendor.enrich_part(db_conn, part) == "no_enrich set"
+    assert db_conn.execute("SELECT count(*) FROM vendor_part").fetchone()[0] == 0
+
+
 def test_vendor_search_api(client, monkeypatch):
     monkeypatch.setattr(vendor, "search", lambda query, limit=10: [mouser.offer(MOUSER_PART)])
     response = client.get("/vendors/search", params={"q": "OPA277"})

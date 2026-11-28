@@ -19,7 +19,7 @@ class LotChange:
 def create_part(
     conn: sqlite3.Connection, name: str, description: str | None = None,
     manufacturer: str | None = None, category: str | None = None,
-    mpn: str | None = None, category_id: int | None = None,
+    mpn: str | None = None, category_id: int | None = None, no_enrich: bool = False,
 ) -> int:
     if category is not None and category_id is not None:
         raise ValueError("Supply category or category_id, not both")
@@ -28,7 +28,7 @@ def create_part(
             category_id = create_category_if_notexist(conn, category)
         return records._insert(conn, "part", {
             "name": name, "description": description, "manufacturer": manufacturer,
-            "category_id": category_id, "mpn": mpn,
+            "category_id": category_id, "mpn": mpn, "no_enrich": no_enrich,
         })
 
 
@@ -138,4 +138,43 @@ def lot_history(conn: sqlite3.Connection, lot_id: int) -> list[sqlite3.Row]:
     records.get(conn, "part_lot", lot_id)
     return conn.execute(
         "SELECT * FROM stock_movement WHERE part_lot_id = ? ORDER BY id", (lot_id,),
+    ).fetchall()
+
+
+_SUBTREE = (
+    "WITH RECURSIVE subtree(id) AS ("
+    "SELECT id FROM category WHERE id = ? "
+    "UNION ALL "
+    "SELECT c.id FROM category c JOIN subtree s ON c.parent_id = s.id) "
+)
+
+
+def find_parts(
+    conn: sqlite3.Connection, text: str, *, category_id: int | None = None,
+    limit: int = 100, offset: int = 0,
+) -> list[sqlite3.Row]:
+    """Parts whose name, MPN, manufacturer or description contains the text."""
+    like = f"%{text}%"
+    if category_id is None:
+        return conn.execute(
+            "SELECT * FROM part WHERE name LIKE ? OR mpn LIKE ? OR manufacturer LIKE ? "
+            "OR description LIKE ? ORDER BY id LIMIT ? OFFSET ?",
+            (like, like, like, like, limit, offset),
+        ).fetchall()
+    return conn.execute(
+        _SUBTREE + "SELECT * FROM part WHERE (name LIKE ? OR mpn LIKE ? "
+        "OR manufacturer LIKE ? OR description LIKE ?) "
+        "AND category_id IN (SELECT id FROM subtree) ORDER BY id LIMIT ? OFFSET ?",
+        (category_id, like, like, like, like, limit, offset),
+    ).fetchall()
+
+
+def parts_in_category(
+    conn: sqlite3.Connection, category_id: int, *, limit: int = 100, offset: int = 0,
+) -> list[sqlite3.Row]:
+    """Parts in this category or any descendant category."""
+    return conn.execute(
+        _SUBTREE + "SELECT * FROM part WHERE category_id IN (SELECT id FROM subtree) "
+        "ORDER BY id LIMIT ? OFFSET ?",
+        (category_id, limit, offset),
     ).fetchall()

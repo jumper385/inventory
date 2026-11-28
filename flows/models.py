@@ -20,6 +20,7 @@ class Payload(BaseModel):
         non_null = {
             "name", "path", "part_id", "vendor", "vendor_pn", "quantity",
             "status", "lot_type", "slot_kind", "accepts_cut_tape", "reason",
+            "no_enrich",
         }
         for field in self.model_fields_set & non_null:
             if getattr(self, field) is None:
@@ -64,6 +65,7 @@ class PartCreate(Payload):
     manufacturer: str | None = None
     category_id: ID | None = None
     category: Name | None = None
+    no_enrich: bool = False
 
 
 class PartUpdate(Payload):
@@ -72,6 +74,7 @@ class PartUpdate(Payload):
     mpn: str | None = None
     manufacturer: str | None = None
     category_id: ID | None = None
+    no_enrich: bool | None = None
 
 
 class VendorPartCreate(Payload):

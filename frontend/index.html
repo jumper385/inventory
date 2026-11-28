@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Inventory</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <nav>
+      <a href="#/parts">parts</a>
+      <a href="#/categories">categories</a>
+      <a href="#/locations">locations</a>
+      <a href="#/intake">intake</a>
+      <a href="#/stocktake">stocktake</a>
+      <a href="#/live">live</a>
+    </nav>
+    <form id="omnibox">
+      <input id="scan" placeholder="scan or paste any label" autocomplete="off">
+    </form>
+    <label id="photo" title="photograph a label">📷
+      <input type="file" id="camera" accept="image/*" capture="environment" hidden>
+    </label>
+  </header>
+  <main><div id="status"></div><div id="view"></div></main>
+  <script src="app.js"></script>
+</body>
+</html>

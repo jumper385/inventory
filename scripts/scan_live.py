@@ -120,10 +120,10 @@ def text(image: np.ndarray, line: str, origin: tuple[int, int], colour=WHITE, sc
 
 
 def describe(found: scanner.Scan) -> tuple[str, tuple]:
-    if found.part:
-        return f"{found.part.vendor} {found.part.mpn or '?'}", GREEN
     if found.label:
         return f"{found.label.table} {found.label.id}", BLUE
+    if found.part:
+        return f"{found.part.vendor} {found.part.mpn or '?'}", GREEN
     return "not recognised", ORANGE
 
 
@@ -222,43 +222,44 @@ class Bench:
         return self.notes[found.code.payload]
 
 def record_lines(api: Api, found: scanner.Scan) -> Lines:
-    """What the server knows about a code, or what receiving it would do."""
-    if found.part:
+    """What the server knows about a code, or what receiving it would do. Our own labels
+    (which also parse as generic ECIA parts) resolve as records, never as intake."""
+    if found.label and found.label.table != "build_session":
         try:
-            plan = api.post("/intake/preview", {"payload": found.code.payload})
+            if found.label.table == "part_lot":
+                lot = api.get(f"/lots/{found.label.id}")
+                part = api.get(f"/parts/{lot['part_id']}")
+                where = (api.get(f"/locations/{lot['location_id']}")["name"]
+                         if lot["location_id"] else "no location")
+                name = f"{part['name']}, {lot['quantity']} @ {where}"
+            else:
+                name = api.get(f"/{found.label.table}s/{found.label.id}")["name"]
         except ApiError as error:
-            return [(f"  {error.body.get('detail', error)}", ORANGE)]
-        target = ("new part" if plan["part_id"] is None
-                  else f"part {plan['part_id']} by {plan['match']}")
-        lines = [(f"  r -> {target}: {plan['quantity']} x {plan['lot_type']}", GREEN)]
-        if plan["duplicate_lot_ids"]:
-            lines.append((f"  ALREADY RECEIVED as lot {plan['duplicate_lot_ids']} (a = again)",
-                          ORANGE))
-        if plan["other_part_ids"]:
-            lines.append((f"  same MPN also on part {plan['other_part_ids']}", ORANGE))
-        return lines
-    if found.label is None or found.label.table == "build_session":
+            if error.status == 404:
+                return [("  not in the database", ORANGE)]
+            return [(f"  server: {error}", ORANGE)]
+        return [(f"  {name}", BLUE)]
+    if not found.part:
         return []
     try:
-        if found.label.table == "part_lot":
-            lot = api.get(f"/lots/{found.label.id}")
-            part = api.get(f"/parts/{lot['part_id']}")
-            where = (api.get(f"/locations/{lot['location_id']}")["name"]
-                     if lot["location_id"] else "no location")
-            name = f"{part['name']}, {lot['quantity']} @ {where}"
-        else:
-            name = api.get(f"/{found.label.table}s/{found.label.id}")["name"]
+        plan = api.post("/intake/preview", {"payload": found.code.payload})
     except ApiError as error:
-        if error.status == 404:
-            return [("  not in the database", ORANGE)]
-        return [(f"  server: {error}", ORANGE)]
-    return [(f"  {name}", BLUE)]
+        return [(f"  {error.body.get('detail', error)}", ORANGE)]
+    target = ("new part" if plan["part_id"] is None
+              else f"part {plan['part_id']} by {plan['match']}")
+    lines = [(f"  r -> {target}: {plan['quantity']} x {plan['lot_type']}", GREEN)]
+    if plan["duplicate_lot_ids"]:
+        lines.append((f"  ALREADY RECEIVED as lot {plan['duplicate_lot_ids']} (a = again)",
+                      ORANGE))
+    if plan["other_part_ids"]:
+        lines.append((f"  same MPN also on part {plan['other_part_ids']}", ORANGE))
+    return lines
 
 
 def act(bench: Bench, scans: list[scanner.Scan], again: bool = False) -> str:
     """The r key: receive the vendor label in view, and/or shelve the current lot."""
-    found_vendor = [found for found in scans if found.part]
-    # Sets: our labels carry their own code twice (Code 128 and DataMatrix).
+    found_vendor = [found for found in scans if found.part and found.label is None]
+    # Sets: one label can show as several codes (Code 128 plus the ECIA DataMatrix).
     lots = sorted({f.label.id for f in scans if f.label and f.label.table == "part_lot"})
     shelves = sorted({f.label.id for f in scans if f.label and f.label.table == "location"})
     if len(found_vendor) + len(lots) > 1 or len(shelves) > 1:
@@ -298,7 +299,7 @@ def enrich_view(bench: Bench, scans: list[scanner.Scan]) -> str:
     part_ids = set()
     try:
         for found in scans:
-            if found.part:
+            if found.part and found.label is None:
                 plan = bench.api.post("/intake/preview", {"payload": found.code.payload})
                 if plan["part_id"] is None:
                     return "That label's part doesn't exist yet: press r to receive it"

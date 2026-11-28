@@ -63,7 +63,8 @@ def test_parse_vendor_labels(payload, expected):
 
 def test_parse_unknown_payload():
     assert scanner.parse("L12") is None
-    assert scanner.parse(f"[)>{RS}06{GS}Qmany{RS}{EOT}").quantity is None
+    # ECIA without a part number (1P or P) is not a part record: our own location labels.
+    assert scanner.parse(f"[)>{RS}06{GS}Qmany{RS}{EOT}") is None
 
 
 def test_decode_finds_every_code_with_its_box():

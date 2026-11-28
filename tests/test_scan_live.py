@@ -97,9 +97,28 @@ def test_p_prints_what_is_in_view_else_the_current_lot(bench, shelf, monkeypatch
     assert scan_live.print_label(bench, seen(part, lot, place)) == f"printed {lot}"
     assert scan_live.print_label(bench, seen(place)) == f"printed {place}"
     assert scan_live.print_label(bench, seen(part)) == f"printed {part}"
-    assert [{c.code.payload for c in scanner.scan(np.array(i))} for i in printed] == [
-        {lot, part}, {lot, part}, {place}, {part}]
+    # The printed labels resolve back through their Code 128s and the ECIA DataMatrix alike.
+    assert [{c.label for c in scanner.scan(np.array(i))} for i in printed] == [
+        {label.Label("part_lot", 1), label.Label("part", 1)},
+        {label.Label("part_lot", 1), label.Label("part", 1)},
+        {label.Label("location", shelf)}, {label.Label("part", 1)}]
     assert scan_live.print_label(bench, seen("L_00000000000999")).startswith("Not printed")
+
+
+def test_ecia_lot_label_in_view_is_a_lot_not_a_vendor_label(bench, shelf, client):
+    """Our DataMatrix parses as a generic ECIA part AND resolves as our label; the bench
+    must treat it as the lot, never as something to receive."""
+    scan_live.act(bench, seen(DIGIKEY_REEL))
+    ecia = scanner.ecia
+    matrix = (f"[)>{ecia.RS}06{ecia.GS}1PRC0805FR-07715RL{ecia.GS}Q5000{ecia.GS}"
+              f"{label.CODE_DI}{label.code('part_lot', 1)}{ecia.RS}{ecia.EOT}")
+    [found] = seen(matrix)
+    assert found.part and found.part.vendor == "other"
+    assert found.label == label.Label("part_lot", 1)
+    assert bench.describe(found) == [("  RC0805FR-07715RL, 5000 @ no location", scan_live.BLUE)]
+    assert scan_live.act(bench, seen(matrix, label.code("location", shelf))) == (
+        f"lot 1 -> shelf {shelf}")
+    assert client.get("/lots/1").json()["location_id"] == shelf
 
 
 def test_p_on_a_vendor_label_prints_the_lot_received_from_it(bench, monkeypatch):

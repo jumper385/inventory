@@ -34,9 +34,12 @@ def enrich_part(conn: sqlite3.Connection, part_id: int,
                 vendor_name: str | None = None) -> str | None:
     """Fill a part's gaps from the vendor APIs: missing description / manufacturer, and a
     vendor_part per vendor whose catalogue has the exact MPN. Prefers vendor_name's offer.
+    Parts flagged no_enrich (generic parts) are never touched, not even searched.
     Returns a note on what changed, None on no match. API problems come back as the note
     text instead of raising - enriching must never undo the write that triggered it."""
     part = records.get(conn, "part", part_id)
+    if part["no_enrich"]:
+        return "no_enrich set"
     if not part["mpn"]:
         return None
     try:

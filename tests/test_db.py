@@ -410,6 +410,19 @@ def test_init_rejects_newer_and_unversioned_legacy_schemas():
     legacy.close()
 
 
+def test_init_migrates_version_2_databases():
+    conn = db.connect(":memory:")
+    db.init_db(conn)
+    conn.execute("ALTER TABLE part DROP COLUMN no_enrich")  # back to the v2 part table
+    conn.execute("PRAGMA user_version = 2")
+    conn.execute("INSERT INTO part (name, mpn) VALUES ('Old', 'X1')")
+    db.init_db(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == db.SCHEMA_VERSION
+    assert conn.execute("SELECT no_enrich FROM part WHERE name = 'Old'").fetchone()[0] == 0
+    assert db.database_health(conn)["initialized"] is True
+    conn.close()
+
+
 def test_init_rejects_incompatible_versioned_schema():
     conn = db.connect(":memory:")
     conn.execute(f"PRAGMA user_version = {db.SCHEMA_VERSION}")

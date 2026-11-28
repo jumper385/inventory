@@ -1,6 +1,14 @@
 import pytest
 
 
+def test_part_no_enrich_flag(client):
+    part = client.post("/parts", json={"name": "generic", "mpn": "G1", "no_enrich": True})
+    assert part.status_code == 201 and part.json()["no_enrich"] == 1
+    assert client.patch(
+        f"/parts/{part.json()['id']}", json={"no_enrich": False}).json()["no_enrich"] == 0
+    assert client.patch(f"/parts/{part.json()['id']}", json={"no_enrich": None}).status_code == 422
+
+
 def test_parts_and_vendors_api_crud(client):
     part = client.post("/parts", json={
         "name": "10k resistor", "category": "Passive->Resistors", "manufacturer": "Yageo", "mpn": "R10K",
@@ -115,3 +123,51 @@ def test_lot_raw_scan_is_stored_exactly(client):
     lot = client.post("/lots", json={"part_id": part, "quantity": 5, "raw_scan": raw})
     assert lot.status_code == 201
     assert client.get(f"/lots/{lot.json()['id']}").json()["raw_scan"] == raw
+
+
+def test_part_search_matches_name_mpn_manufacturer_and_description(client):
+    client.post("/parts", json={"name": "10k 0603 1%"})
+    client.post("/parts", json={"name": "IC", "mpn": "NE555DR", "manufacturer": "TI"})
+    client.post("/parts", json={"name": "res", "description": "thick film 10k"})
+    assert [p["name"] for p in client.get("/parts", params={"q": "10k"}).json()] == [
+        "10k 0603 1%", "res"]
+    assert [p["name"] for p in client.get("/parts", params={"q": "ne555"}).json()] == ["IC"]
+    assert [p["name"] for p in client.get("/parts", params={"q": "ti"}).json()] == ["IC"]
+    assert client.get("/parts", params={"q": "nothing"}).json() == []
+    assert len(client.get("/parts").json()) == 3
+
+
+def test_part_list_filters_by_category(client):
+    cat = client.post("/categories/path", json={"path": "ICs->Timers"}).json()["id"]
+    client.post("/parts", json={"name": "NE555DR", "category_id": cat})
+    client.post("/parts", json={"name": "10k 0603"})
+    assert [p["name"] for p in client.get("/parts", params={"category_id": cat}).json()] == ["NE555DR"]
+    both = client.get("/parts", params={"category_id": cat, "q": "ne555"}).json()
+    assert [p["name"] for p in both] == ["NE555DR"]
+    assert client.get("/parts", params={"category_id": cat, "q": "10k"}).json() == []
+    # the filter covers the whole subtree: the parent category finds the child's parts
+    root = client.get("/categories").json()[0]["id"]
+    assert [p["name"] for p in client.get("/parts", params={"category_id": root}).json()] == ["NE555DR"]
+    assert [p["name"] for p in
+            client.get("/parts", params={"category_id": root, "q": "ne555"}).json()] == ["NE555DR"]
+
+
+def test_lot_list_filters_for_stocktake(client):
+    part = client.post("/parts", json={"name": "IC"}).json()["id"]
+    other = client.post("/parts", json={"name": "R"}).json()["id"]
+    drawer = client.post("/locations", json={"name": "drawer"}).json()["id"]
+    first = client.post("/lots", json={
+        "part_id": part, "quantity": 50, "location_id": drawer}).json()["id"]
+    client.post("/lots", json={"part_id": part, "quantity": 10})
+    client.post("/lots", json={"part_id": other, "quantity": 5, "location_id": drawer})
+    in_drawer = client.get("/lots", params={"location_id": drawer}).json()
+    assert [lot["id"] for lot in in_drawer] == [first, 3]
+    assert [lot["id"] for lot in client.get("/lots", params={"part_id": part}).json()] == [1, 2]
+    both = client.get("/lots", params={"part_id": part, "location_id": drawer}).json()
+    assert [lot["id"] for lot in both] == [first]
+    assert client.get("/lots", params={"status": "expired"}).json() == []
+    assert client.get("/lots", params={"status": "unknown"}).status_code == 422
+    assert len(client.get("/lots").json()) == 3
+    # the putaway queue: lots never shelved
+    assert [lot["id"] for lot in client.get("/lots", params={"unlocated": True}).json()] == [2]
+    assert client.get("/lots", params={"unlocated": True, "location_id": drawer}).status_code == 422
