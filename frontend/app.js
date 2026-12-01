@@ -670,16 +670,67 @@ async function partNamesFor(lots) {
   return names;
 }
 
+/* A working table of lots for reorg: qty editable (adjust), a "shelve at" combo
+   per lot that writes the move at once, and a label print button. */
+function lotTable(lots, partNames, locations, empty) {
+  return `<table><tr><th>lot</th><th>part</th><th>qty</th><th>type</th><th>status</th>
+    <th>location</th><th>shelve at</th><th></th></tr>
+    ${lots.map((lot) => row([
+      `#${lot.id}`, esc(partNames.get(lot.part_id)),
+      `<input type="number" min="0" value="${lot.quantity}" data-lot="${lot.id}" data-was="${lot.quantity}">`,
+      esc(lot.lot_type) + (lot.tape_width_mm ? ` ${lot.tape_width_mm}mm` : ""),
+      esc(lot.status),
+      lot.location_id ? esc(locations.paths.get(lot.location_id)) : "—",
+      `<input data-homelot="${lot.id}" placeholder="—" value="">`,
+      `<button data-print="part_lot/${lot.id}">print</button>`,
+    ])).join("") || row([empty])}</table>`;
+}
+
+/* Lot finder: a scan (our L/P label or a vendor label), a bare lot number, or a
+   part search string — all resolve to a list of lots. */
+async function findLots(query) {
+  const { label, part } = await api("/scan/text", "POST", { payload: query });
+  if (label?.table === "part_lot") return [await api(`/lots/${label.id}`)];
+  if (label?.table === "part") return api(`/lots?part_id=${label.id}&limit=1000`);
+  if (part) {   // a vendor label: the lots of the part intake would match
+    const plan = await api("/intake/preview", "POST", { payload: query });
+    return plan.part_id ? api(`/lots?part_id=${plan.part_id}&limit=1000`) : [];
+  }
+  const found = new Map();
+  if (/^\d+$/.test(query)) {
+    try {
+      const lot = await api(`/lots/${query}`);
+      found.set(lot.id, lot);
+    } catch { /* no such lot number — fall through to the part search */ }
+  }
+  for (const p of await api(`/parts?q=${encodeURIComponent(query)}&limit=1000`)) {
+    for (const lot of await api(`/lots?part_id=${p.id}&limit=1000`)) found.set(lot.id, lot);
+  }
+  return [...found.values()];
+}
+
+function wireFindForm() {
+  document.getElementById("find").addEventListener("submit", (event) => {
+    event.preventDefault();
+    const query = document.getElementById("findq").value.trim();
+    if (query) location.hash = `#/stocktake/find/${encodeURIComponent(query)}`;
+  });
+}
+
 async function stocktakeView(id) {
   if (!id) {
     const [tree, unlocated] = await Promise.all([
       fetchTree("locations"), api("/lots?unlocated=true&limit=1000")]);
     view.innerHTML = `
-      <h1>stocktake — pick a location</h1>
+      <h1>stocktake</h1>
+      <form id="find"><input id="findq" autocomplete="off"
+        placeholder="find lots — scan a label, type a lot # or a part"></form>
       <p><a href="#/stocktake/unlocated">unlocated lots (${unlocated.length})</a> — received but never shelved</p>
+      <p>or pick a location to count:</p>
       <input id="pick" placeholder="type to filter locations">
       <ul>${tree.rows.map((l) =>
         `<li><a href="#/stocktake/${l.id}">${esc(tree.paths.get(l.id))}</a></li>`).join("")}</ul>`;
+    wireFindForm();
     makeCombo(document.getElementById("pick"), pathEntries(tree), {
       onPick: (entry) => { location.hash = `#/stocktake/${entry.value}`; },
     });
@@ -692,12 +743,8 @@ async function stocktakeView(id) {
     view.innerHTML = `
       <h1>unlocated lots</h1>
       <p><a href="#/stocktake">all locations</a> — type or scan a shelf for each lot; picking one writes the move.</p>
-      <table><tr><th>lot</th><th>part</th><th>qty</th><th>type</th><th>shelve at</th><th></th></tr>
-      ${lots.map((lot) => row([
-        `#${lot.id}`, esc(partNames.get(lot.part_id)), lot.quantity, esc(lot.lot_type),
-        `<input data-homelot="${lot.id}" placeholder="—" value="">`,
-        `<button data-print="part_lot/${lot.id}">print</button>`,
-      ])).join("") || row(["nothing waiting — everything is shelved"])}</table>`;
+      ${lotTable(lots, partNames, locations, "nothing waiting — everything is shelved")}`;
+    wireLotQtyInputs(view, "stocktake unlocated");
     wireLotHomeCombos(view, pathEntries(locations));
     wirePrintButtons(view);
     return;
@@ -714,6 +761,24 @@ async function stocktakeView(id) {
       `<input type="number" min="0" value="${lot.quantity}" data-lot="${lot.id}" data-was="${lot.quantity}">`,
     ])).join("") || row(["empty — nothing expected here"])}</table>`;
   wireLotQtyInputs(view, `stocktake ${location.name}`);
+}
+
+/* Lot finder results: stays on its own hash so a move or count re-renders the
+   same result list with the lot's new state. */
+async function stocktakeFindView(query) {
+  const [lots, locations] = await Promise.all([findLots(query), fetchTree("locations")]);
+  const partNames = await partNamesFor(lots);
+  view.innerHTML = `
+    <h1>find lots</h1>
+    <form id="find"><input id="findq" value="${esc(query)}" autocomplete="off"
+      placeholder="scan a label, type a lot # or a part"></form>
+    <p>${lots.length} lot(s) — edit a count or pick a shelf; both write at once.
+    <a href="#/stocktake">all locations</a></p>
+    ${lotTable(lots, partNames, locations, "no lots match")}`;
+  wireFindForm();
+  wireLotQtyInputs(view, `reorg: ${query}`);
+  wireLotHomeCombos(view, pathEntries(locations));
+  wirePrintButtons(view);
 }
 
 /* ---------- live camera: frame snapshots decoded by the server ---------- */
@@ -813,6 +878,7 @@ const routes = [
   [/^\/categories\/(\d+)$/, categoryPartsView],
   [/^\/locations$/, locationsView],
   [/^\/intake$/, intakeView],
+  [/^\/stocktake\/find\/(.+)$/, (query) => stocktakeFindView(decodeURIComponent(query))],
   [/^\/stocktake(?:\/(\d+|unlocated))?$/, stocktakeView],
   [/^\/live$/, liveView],
 ];

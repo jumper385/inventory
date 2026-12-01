@@ -78,7 +78,10 @@ root/
 |                    decoding stays server-side — getUserMedia needs localhost or https.
 |                    Views: parts (search also matches locations/categories, vendor search-and-select
 |                    prefill, edit, enrich, lots with qty/location), categories + locations (path creation,
-|                    per-node manage: rename, re-parent, delete, slot editing, print), intake, stocktake.
+|                    per-node manage: rename, re-parent, delete, slot editing, print), intake, stocktake
+|                    (per-location counts, unlocated shelving, and a lot finder at #/stocktake/find/<query>:
+|                    scan a label, type a lot # or search a part -> matching lots with editable counts and
+|                    shelve-at combos that write the move at once).
 |                    Tree fields are typed combo inputs with as-you-type suggestions; unknown paths get a
 |                    "+ create" entry (created via the /path endpoints on use). A scanned vendor label previews intake first: known part -> its page,
 |                    new part -> intake with the plan ready. Scanning never writes; the user confirms.
