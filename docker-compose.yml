@@ -9,13 +9,16 @@ services:
       INVENTORY_DB: /data/inventory.sqlite3
     volumes:
       - inventory-data:/data
-    # To reach a USB Brother QL printer from the container (Linux host), either:
-    #   1. set BROTHER_QL_PRINTER=usb://0x04f9:0x2042 (already in .env), and
-    #   2. pass the USB bus through, e.g.:
+    # Printer options (BROTHER_QL_PRINTER in .env):
+    #   1. Network (recommended): run p910nd on whatever machine has the printer
+    #      (the Docker host, a Raspberry Pi, an OpenWrt router), e.g.
+    #      `p910nd -f /dev/usb/lp0 0`, then set BROTHER_QL_PRINTER=tcp://<host>:9100.
+    #      No USB passthrough, no privileged container, printer anywhere on the LAN.
+    #   2. USB passthrough (printer plugged into the Docker host, Linux only):
+    #      set BROTHER_QL_PRINTER=usb://0x04f9:0x2042 and add:
     #      devices:
     #        - /dev/bus/usb:/dev/bus/usb
     #      privileged: true
-    # or run brother_ql's network backend and point BROTHER_QL_PRINTER at tcp://<host>.
     restart: unless-stopped
 
 volumes:

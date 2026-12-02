@@ -30,7 +30,8 @@ scan a label, and the server tells you what it is, where it lives, and where it 
   p prints the label of what's in view: a lot / shelf / part label, or a received vendor label's
   lot (else the current lot), s saves the frame + payloads to the git-ignored `captures/`, q quits.
   Needs the GUI `opencv-python` and `httpx` (dev requirements).
-- Printing: set `BROTHER_QL_PRINTER` (e.g. `usb://0x04f9:0x2042`; find it with `brother_ql -b pyusb discover`),
+- Printing: set `BROTHER_QL_PRINTER` — `usb://0x04f9:0x2042` (find it with `brother_ql -b pyusb discover`)
+  or `tcp://<host>:9100` for a printer shared over the network (e.g. p910nd); the backend follows the scheme —
   optionally `BROTHER_QL_MODEL` (QL-700) and `BROTHER_QL_LABEL` (62), in the environment or `.env`.
 - Import from Part-DB: `python scripts/import_partdb.py <copy of Part-DB app.db> [--db target] [--dry-run]`.
   Keeps Part-DB IDs for categories, locations, parts, vendor parts and lots so printed labels stay valid; the

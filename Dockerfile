@@ -1,8 +1,9 @@
 FROM python:3.12-slim
 
-# opencv-python needs libGL and glib even for server-side decode only
+# opencv-python needs libGL and glib even for server-side decode only;
+# libusb lets brother_ql's pyusb backend work if a printer is passed through
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libgl1 libglib2.0-0 \
+    libgl1 libglib2.0-0 libusb-1.0-0 \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

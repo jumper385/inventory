@@ -181,7 +181,8 @@ def print_image(image: Image.Image) -> None:
     raster = BrotherQLRaster(os.environ.get("BROTHER_QL_MODEL", "QL-700"))
     instructions = convert(qlr=raster, images=[image.convert("RGB")],
                            label=os.environ.get("BROTHER_QL_LABEL", "62"), rotate="0", cut=True)
-    send(instructions, printer, "pyusb", blocking=True)
+    backend = {"usb": "pyusb", "tcp": "network"}.get(printer.split("://", 1)[0], "pyusb")
+    send(instructions, printer, backend, blocking=True)
 
 
 def try_print(conn: sqlite3.Connection, table: str, record_id: int) -> str | None:
