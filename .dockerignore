@@ -1,0 +1,11 @@
+.git
+.github
+.env
+*.sqlite3
+captures/
+tests/
+__pycache__/
+*.pyc
+.dockerignore
+Dockerfile
+docker-compose.yml

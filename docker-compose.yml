@@ -1,0 +1,22 @@
+services:
+  inventory:
+    build: .
+    ports:
+      - "8000:8000"
+    # Vendor API keys and printer settings; .env is never baked into the image
+    env_file: .env
+    environment:
+      INVENTORY_DB: /data/inventory.sqlite3
+    volumes:
+      - inventory-data:/data
+    # To reach a USB Brother QL printer from the container (Linux host), either:
+    #   1. set BROTHER_QL_PRINTER=usb://0x04f9:0x2042 (already in .env), and
+    #   2. pass the USB bus through, e.g.:
+    #      devices:
+    #        - /dev/bus/usb:/dev/bus/usb
+    #      privileged: true
+    # or run brother_ql's network backend and point BROTHER_QL_PRINTER at tcp://<host>.
+    restart: unless-stopped
+
+volumes:
+  inventory-data:

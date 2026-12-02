@@ -9,6 +9,8 @@ scan a label, and the server tells you what it is, where it lives, and where it 
 - Python 3.11+ is required (standard-library `StrEnum`).
 - Install: `pip install -r requirements-dev.txt` (runtime only: `requirements.txt`).
 - Run: `uvicorn app:app --reload`
+- Deploy: `docker compose up -d --build` (SQLite lives in the `inventory-data` volume at `/data`;
+  `.env` is passed via `env_file`, never baked into the image).
 - Initialize explicitly: `python -m core.db`. Startup also initializes automatically and preserves existing data.
 - Test: `pytest tests/`
 - The SQLite file path is set in `core/db.py`. Tests must use a temporary/in-memory DB, never the real file.
